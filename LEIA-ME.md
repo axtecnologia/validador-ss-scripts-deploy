@@ -1,27 +1,19 @@
-# Validador local de scripts SQL Server
+# Validador local de dependências SQL Server
 
-## Fluxo desejado
-
-1. O PowerShell lê os arquivos `.sql` e valida a sintaxe usando o parser T-SQL 150 do SQL Server 2019.
-2. O PowerShell gera outro arquivo `.sql` com as verificações de referências encontradas e as alterações de modelo reconhecidas nos scripts, na ordem em que serão aplicados.
-3. Você revisa e executa manualmente o SQL gerado no banco de desenvolvimento.
-
-O PowerShell não abre conexão com o SQL Server. O SQL de validação consulta os catálogos do banco durante a execução, usando as suas permissões, e deve usar apenas tabelas temporárias (`#...`) para organizar as verificações. Não deve executar nem incluir os scripts originais como comandos a aplicar.
-
-## O que existe nesta pasta hoje
-
-`Validar-Sintaxe.ps1` implementa somente a primeira etapa. Ele lê `.sql` recursivamente, valida a gramática e gera um relatório JSON. Não se conecta ao banco e não altera arquivos de banco.
+Execute PowerShell 5.1 a partir da pasta que contém os arquivos `.sql`:
 
 ```powershell
-.\Validar-Sintaxe.ps1 -PastaScripts "C:\caminho\dos\scripts" -Relatorio ".\relatorio-sintaxe.json"
+& 'C:\caminho\ValidadorSql\Gerar-Validacao.ps1'
 ```
 
-O script procura `Microsoft.SqlServer.TransactSql.ScriptDom.dll` nas pastas padrão do SQL Server/SSMS. Se a DLL estiver em outro local, informe `-ScriptDomPath`. Ele não baixa dependências. O ambiente informado usa PowerShell 5.1.
+O gerador lê os `.sql` da pasta atual em ordem alfabética e cria `VerificarDependencias_Gerado.sql` nela. O arquivo gerado não é incluído na leitura seguinte. O PowerShell não se conecta ao banco e não requer ScriptDom.
 
-## O que ainda será construído
+Execute o SQL gerado manualmente no banco de desenvolvimento. Ele consulta `sys.objects`, `sys.schemas` e `sys.columns` e retorna linhas com SUCESSO, FALHA ou ANALISE MANUAL. Não executa o conteúdo original dos scripts e não cria/alter objetos permanentes.
 
-A geração do SQL de validação ainda não está implementada. Ela precisa extrair referências e DDL da árvore sintática do ScriptDom. O SQL gerado comparará as referências com os catálogos visíveis e com um modelo temporário que representa mudanças anteriores na sequência — por exemplo, uma tabela criada no primeiro arquivo deve ser considerada ao validar uma procedure posterior.
+## Escopo e cautelas
 
-Aliases precisam ser resolvidos no escopo de cada consulta; schemas não serão presumidos. Quando SQL dinâmico depender de valores montados em tempo de execução ou uma alteração não puder ser interpretada com segurança, o relatório/SQL gerado deve apontar revisão humana, não aprovar silenciosamente.
+O analisador local reconhece referências comuns em `FROM`, `JOIN`, `INTO`, `UPDATE`, `REFERENCES`, `EXEC`, `MERGE` e `DELETE FROM`, além de referências `alias.coluna` quando consegue associar o alias. Modela colunas declaradas em `CREATE TABLE` para referências em arquivos posteriores.
 
-Não é necessário compartilhar scripts corporativos. O desenvolvimento pode usar exemplos sintéticos. Como não teremos exemplos reais, situações não resolvidas com segurança devem ser marcadas para revisão manual.
+É um analisador conservador e sem o parser oficial ScriptDom. Ele não consegue garantir a extração de toda forma válida de T-SQL. Registra para análise manual SQL dinâmico, SELECTs com colunas não qualificadas e DDL cujo efeito não modela completamente (como ALTER/DROP de objetos). A verificação de catálogo também não distingue objeto inexistente de metadados ocultos por permissões; esses casos aparecem como análise manual.
+
+Assim, SUCESSO vale apenas para a referência reconhecida e mostrada na saída. Antes de usar o resultado para qualquer decisão, revise todos os itens ANALISE MANUAL e o conteúdo do SQL gerado.
