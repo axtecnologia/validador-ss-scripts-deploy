@@ -1,186 +1,406 @@
+# Executar no PowerShell 5.1. Os arquivos são lidos da pasta deste .ps1.
 $ErrorActionPreference = 'Stop'
-$root = (Get-Location).Path
+$root = $PSScriptRoot
 $outputName = 'VerificarDependencias_Gerado.sql'
 $outputPath = Join-Path $root $outputName
 $files = @(Get-ChildItem -LiteralPath $root -Filter '*.sql' -File |
     Where-Object { $_.Name -ne $outputName -and $_.Name -ne 'ValidarSintaxe_Gerado.sql' } |
     Sort-Object Name)
-
 if ($files.Count -eq 0) { throw "Nenhum arquivo .sql encontrado na pasta atual: $root" }
 
-function ConvertTo-SqlLiteral([string] $Value) { return "N'" + $Value.Replace("'", "''") + "'" }
-function Normalize-Identifier([string] $Value) {
-    $v = $Value.Trim()
-    if ($v.StartsWith('[') -and $v.EndsWith(']')) { return $v.Substring(1, $v.Length - 2).Replace(']]', ']') }
-    if ($v.StartsWith('"') -and $v.EndsWith('"')) { return $v.Substring(1, $v.Length - 2).Replace('""', '"') }
-    return $v
+function Sql-Literal([string] $s) { "N'" + $s.Replace("'", "''") + "'" }
+function Identifier-Value([string] $s) {
+    $s = $s.Trim()
+    if ($s.StartsWith('[') -and $s.EndsWith(']')) { return $s.Substring(1, $s.Length - 2).Replace(']]', ']') }
+    if ($s.StartsWith('"') -and $s.EndsWith('"')) { return $s.Substring(1, $s.Length - 2).Replace('""', '"') }
+    return $s
 }
-function Split-ObjectName([string] $Value) {
-    $parts = @([regex]::Matches($Value, '(?:\[[^\]]+(?:\]\])?\]|"(?:""|[^"])*"|[^\.\s]+)') | ForEach-Object { Normalize-Identifier $_.Value })
-    if ($parts.Count -eq 1) { return @{ Schema = ''; Name = $parts[0]; Valid = $true } }
-    if ($parts.Count -eq 2) { return @{ Schema = $parts[0]; Name = $parts[1]; Valid = $true } }
-    return @{ Schema = ''; Name = $Value; Valid = $false }
+function Parse-Name([string] $s) {
+    $id = '(?:\[[^\]]+(?:\]\])?\]|"(?:""|[^"])*"|[A-Za-z_#@][\w$#@]*)'
+    $parts = @([regex]::Matches($s, $id) | ForEach-Object { Identifier-Value $_.Value })
+    if ($parts.Count -eq 1) { return [pscustomobject]@{ Schema='dbo'; Name=$parts[0]; Valid=($parts[0] -notmatch '^[@#]') } }
+    if ($parts.Count -eq 2) { return [pscustomobject]@{ Schema=$parts[0]; Name=$parts[1]; Valid=$true } }
+    return [pscustomobject]@{ Schema=''; Name=$s.Trim(); Valid=$false }
 }
-function Remove-SqlComments([string] $Text) {
-    # Keeps newlines so reported line numbers remain useful.
-    $x = [regex]::Replace($Text, '(?s)/\*.*?\*/', { param($m) ($m.Value -replace '[^\r\n]', ' ') })
-    $x = [regex]::Replace($x, '(?m)--[^\r\n]*', { param($m) ($m.Value -replace '[^\r\n]', ' ') })
-    return $x
+function Read-CreateTableColumns([string] $text, [int] $openIndex) {
+    if ($openIndex -lt 0 -or $openIndex -ge $text.Length -or $text[$openIndex] -ne '(') {
+        return [pscustomobject]@{ Parsed=$false; Columns=@() }
+    }
+    $depth = 0
+    $start = $openIndex + 1
+    $parts = New-Object System.Collections.Generic.List[string]
+    $closeIndex = -1
+    for ($i = $openIndex; $i -lt $text.Length; $i++) {
+        if ($text[$i] -eq '(') { $depth++ }
+        elseif ($text[$i] -eq ')') {
+            $depth--
+            if ($depth -eq 0) {
+                $parts.Add($text.Substring($start, $i - $start))
+                $closeIndex = $i
+                break
+            }
+        }
+        elseif ($text[$i] -eq ',' -and $depth -eq 1) {
+            $parts.Add($text.Substring($start, $i - $start))
+            $start = $i + 1
+        }
+    }
+    if ($closeIndex -lt 0) { return [pscustomobject]@{ Parsed=$false; Columns=@() } }
+    $columns = New-Object System.Collections.Generic.List[string]
+    foreach ($part in $parts) {
+        $trimmed = $part.Trim()
+        if ($trimmed -match ('^(?<n>' + $identifier + ')\s+')) {
+            $columnName = Identifier-Value $Matches.n
+            if ($columnName -notmatch '^(?i:CONSTRAINT|PRIMARY|FOREIGN|UNIQUE|CHECK|INDEX)$') { $columns.Add($columnName) }
+        }
+    }
+    return [pscustomobject]@{ Parsed=$true; Columns=@($columns) }
+}
+function Blank-Comments([string] $s) {
+    $s = [regex]::Replace($s, '(?s)/\*.*?\*/', { param($m) ($m.Value -replace '[^\r\n]', ' ') })
+    return [regex]::Replace($s, '(?m)--[^\r\n]*', { param($m) ($m.Value -replace '[^\r\n]', ' ') })
+}
+function Blank-Strings([string] $s) {
+    return [regex]::Replace($s, "'(?:''|[^'])*'", { param($m) ($m.Value -replace '[^\r\n]', ' ') })
+}
+function Add-Dependency([string] $type, [string] $parent, [string] $name, [string] $file, [int] $line, [int] $position) {
+    $key = ($type + '|' + $parent + '|' + $name).ToLowerInvariant()
+    if (-not $dependencyKeys.ContainsKey($key)) {
+        $dependencyKeys[$key] = $true
+        $dependencies.Add([pscustomobject]@{ Type=$type; Parent=$parent; Name=$name; File=$file; Line=$line; Position=$position; FileIndex=$script:activeFileIndex })
+    }
+}
+function Add-Manual([string] $file, [int] $line, [string] $why) {
+    $key = ($file + '|' + $line + '|' + $why).ToLowerInvariant()
+    if (-not $manualKeys.ContainsKey($key)) {
+        $manualKeys[$key] = $true
+        $manual.Add([pscustomobject]@{ File=$file; Line=$line; Reason=$why })
+    }
 }
 
-$refs = New-Object System.Collections.Generic.List[object]
+$dependencies = New-Object System.Collections.Generic.List[object]
+$dependencyKeys = @{}
 $manual = New-Object System.Collections.Generic.List[object]
-$modelObjects = New-Object System.Collections.Generic.List[object]
+$manualKeys = @{}
+$dropEvents = New-Object System.Collections.Generic.List[object]
+$knownFunctions = @{}
+$knownSynonyms = @{}
+$knownTables = @{}
+$knownViews = @{}
+$declaredObjects = New-Object System.Collections.Generic.List[object]
 $identifier = '(?:\[[^\]]+(?:\]\])?\]|"(?:""|[^"])*"|[A-Za-z_#@][\w$#@]*)'
-$objectPattern = "$identifier(?:\s*\.\s*$identifier){0,2}"
-$keywords = @('AS','ON','WHERE','SET','VALUES','SELECT','WITH','INNER','LEFT','RIGHT','FULL','CROSS','OUTER','UNION','JOIN','GROUP','ORDER','OPTION','PIVOT','UNPIVOT','TABLE','INDEX','KEY','CONSTRAINT','RETURNING')
+$objectName = "$identifier(?:\s*\.\s*$identifier){0,2}"
+$reserved = @('AS','ON','WHERE','SET','VALUES','SELECT','WITH','INNER','LEFT','RIGHT','FULL','CROSS','OUTER','UNION','JOIN','GROUP','ORDER','OPTION','PIVOT','UNPIVOT','TABLE','INDEX','KEY','CONSTRAINT','RETURNING','NOLOCK','HOLDLOCK','READUNCOMMITTED')
+$builtins = @('CAST','CONVERT','COALESCE','ISNULL','NULLIF','IIF','CHOOSE','COUNT','SUM','AVG','MIN','MAX','ROW_NUMBER','RANK','DENSE_RANK','NTILE','LAG','LEAD','ABS','ROUND','CEILING','FLOOR','LEN','LEFT','RIGHT','SUBSTRING','REPLACE','UPPER','LOWER','LTRIM','RTRIM','TRIM','GETDATE','GETUTCDATE','SYSDATETIME','NEWID','NEWSEQUENTIALID','DATEADD','DATEDIFF','DATEPART','YEAR','MONTH','DAY','TRY_CONVERT','TRY_CAST','JSON_VALUE','JSON_QUERY','OPENJSON','STRING_SPLIT','STRING_AGG','PATINDEX','CHARINDEX','FORMAT','SCOPE_IDENTITY','@@IDENTITY','IDENT_CURRENT','HASHBYTES','CHECKSUM','ISNUMERIC','XACT_STATE','ERROR_NUMBER','ERROR_MESSAGE','ERROR_LINE','ERROR_PROCEDURE','ERROR_SEVERITY','ERROR_STATE')
+
+# First pass: declarations identify functions/synonyms whose later usages can be classified.
+$firstPassIndex = 0
+foreach ($file in $files) {
+    $raw = [System.IO.File]::ReadAllText($file.FullName)
+    $code = Blank-Strings (Blank-Comments $raw)
+    $declPattern = '(?i)\bCREATE\s+(?:OR\s+ALTER\s+)?(?<kind>TABLE|VIEW|PROCEDURE|PROC|FUNCTION|SEQUENCE|SYNONYM)\s+(?<n>' + $objectName + ')'
+    foreach ($m in [regex]::Matches($code, $declPattern)) {
+        $n = Parse-Name $m.Groups['n'].Value
+        if ($n.Valid) {
+            $line = ($code.Substring(0, $m.Index).Split("`n")).Count
+            $kind = $m.Groups['kind'].Value.ToUpperInvariant()
+            $columns = @()
+            $columnsParsed = $true
+            if ($kind -eq 'TABLE') {
+                $openParen = $code.IndexOf('(', $m.Index + $m.Length)
+                $tableColumns = Read-CreateTableColumns $code $openParen
+                $columns = @($tableColumns.Columns)
+                $columnsParsed = $tableColumns.Parsed
+            }
+            $declaredObjects.Add([pscustomobject]@{ FileIndex=$firstPassIndex; Line=$line; Position=$m.Index; Schema=$n.Schema; Name=$n.Name; Kind=$kind; Columns=$columns; ColumnsParsed=$columnsParsed })
+        }
+    }
+    foreach ($m in [regex]::Matches($code, '(?i)\bCREATE\s+(?:OR\s+ALTER\s+)?FUNCTION\s+(?<n>' + $objectName + ')')) {
+        $n = Parse-Name $m.Groups['n'].Value
+        if ($n.Valid) { $knownFunctions[($n.Schema + '.' + $n.Name).ToLowerInvariant()] = $true }
+    }
+    foreach ($m in [regex]::Matches($code, '(?i)\bCREATE\s+SYNONYM\s+(?<n>' + $objectName + ')')) {
+        $n = Parse-Name $m.Groups['n'].Value
+        if ($n.Valid) { $knownSynonyms[($n.Schema + '.' + $n.Name).ToLowerInvariant()] = $true }
+    }
+    foreach ($m in [regex]::Matches($code, '(?i)\bCREATE\s+TABLE\s+(?<n>' + $objectName + ')')) {
+        $n = Parse-Name $m.Groups['n'].Value
+        if ($n.Valid) { $knownTables[($n.Schema + '.' + $n.Name).ToLowerInvariant()] = $true }
+    }
+    foreach ($m in [regex]::Matches($code, '(?i)\bCREATE\s+(?:OR\s+ALTER\s+)?VIEW\s+(?<n>' + $objectName + ')')) {
+        $n = Parse-Name $m.Groups['n'].Value
+        if ($n.Valid) { $knownViews[($n.Schema + '.' + $n.Name).ToLowerInvariant()] = $true }
+    }
+    $firstPassIndex++
+}
 
 for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
+    $script:activeFileIndex = $fileIndex
     $file = $files[$fileIndex]
+    $raw = [System.IO.File]::ReadAllText($file.FullName)
+    $withoutComments = Blank-Comments $raw
+    $code = Blank-Strings $withoutComments
     $cteNames = @{}
-    $reader = New-Object System.IO.StreamReader($file.FullName, $true)
-    try { $raw = $reader.ReadToEnd() } finally { $reader.Dispose() }
-    $code = Remove-SqlComments $raw
-    foreach ($cm in [regex]::Matches($code, '(?i)(?:\bWITH|,)\s*(?<name>(?:\[[^\]]+\]|[A-Za-z_][\w$]*))\s+AS\s*\(')) {
-        $cteNames[(Normalize-Identifier $cm.Groups['name'].Value)] = $true
+
+    foreach ($m in [regex]::Matches($code, '(?i)(?:\bWITH|,)\s*(?<n>' + $identifier + ')\s+AS\s*\(')) {
+        $cteNames[(Identifier-Value $m.Groups['n'].Value).ToLowerInvariant()] = $true
     }
 
-    # SQL in strings can be built from runtime values; report it for human review.
-    if ($raw -match '(?is)\bsp_executesql\b|\bEXEC(?:UTE)?\s*(?:\(|@)|\bEXEC(?:UTE)?\s+[^\s;]+\s*\+') {
-        $manual.Add([pscustomobject]@{ File = $file.Name; Line = 1; Reason = 'SQL dinâmico ou EXEC construído; dependências podem depender de valores em tempo de execução.' })
+    # Dynamic SQL strings and unresolved control-built SQL require human review.
+    if ($withoutComments -match '(?is)\bsp_executesql\b|\bEXEC(?:UTE)?\s*(?:\(|@)|\bEXEC(?:UTE)?\s+[^\s;]+\s*\+') {
+        Add-Manual $file.Name 1 'SQL dinamico/EXEC construído; referências podem depender de valores em tempo de execução.'
+    }
+    if ($code -match '(?is)\bEXEC(?:UTE)?\s*\(') {
+        Add-Manual $file.Name 1 'EXEC com expressão entre parênteses não foi expandido; revisar o SQL dinâmico.'
     }
 
-    # Record CREATE TABLE definitions in the virtual model for subsequent files.
-    $lines = $code -split "`r?`n"
-    for ($ln = 0; $ln -lt $lines.Count; $ln++) {
-        if ($lines[$ln] -match ("(?i)\bCREATE\s+TABLE\s+(?<obj>" + $objectPattern + ")\s*\(")) {
-            $name = Split-ObjectName $Matches.obj
-            $cols = New-Object System.Collections.Generic.List[string]
-            $open = $true
-            for ($j = $ln + 1; $j -lt $lines.Count -and $open; $j++) {
-                $line = $lines[$j].Trim()
-                if ($line -match '^\)') { $open = $false; break }
-                if ($line -match ("^(?<col>" + $identifier + ")\s+")) {
-                    $colName = Normalize-Identifier $Matches.col
-                    if ($colName -notmatch '^(?i:CONSTRAINT|PRIMARY|FOREIGN|UNIQUE|CHECK|INDEX)$') { $cols.Add($colName) }
-                }
-            }
-            if ($name.Valid) {
-                $modelObjects.Add([pscustomobject]@{ FileIndex = $fileIndex; Schema = $name.Schema; Name = $name.Name; Columns = @($cols) })
-            } else {
-                $manual.Add([pscustomobject]@{ File = $file.Name; Line = $ln + 1; Reason = 'CREATE TABLE com nome de três partes ou formato não reconhecido.' })
-            }
-        }
-        if ($lines[$ln] -match ("(?i)\bCREATE\s+(?:OR\s+ALTER\s+)?(?<kind>VIEW|PROCEDURE|PROC|FUNCTION|SYNONYM)\s+(?<obj>" + $objectPattern + ")")) {
-            $created = Split-ObjectName $Matches.obj
-            if ($created.Valid) {
-                $modelObjects.Add([pscustomobject]@{ FileIndex = $fileIndex; Schema = $created.Schema; Name = $created.Name; Columns = @() })
-            }
-        }
-        if ($lines[$ln] -match '(?i)\bALTER\s+TABLE\b|\bDROP\s+TABLE\b|\bCREATE\s+(?:OR\s+ALTER\s+)?(?:VIEW|PROCEDURE|PROC|FUNCTION|SYNONYM)\b|\bALTER\s+(?:VIEW|PROCEDURE|PROC|FUNCTION)\b') {
-            # These DDL forms can change what later files can reference; this lightweight analyzer
-            # does not model all their semantics, so do not silently treat later findings as complete.
-            if ($lines[$ln] -notmatch '(?i)\bCREATE\s+TABLE\b') {
-                $manual.Add([pscustomobject]@{ File = $file.Name; Line = $ln + 1; Reason = 'DDL não totalmente modelado; conferir manualmente seus efeitos nos scripts seguintes.' })
-            }
-        }
-    }
-
-    $aliasMap = @{}
-    $aliasAmbiguous = @{}
-    $fromPattern = '(?is)\b(?:FROM|JOIN)\s+(?<obj>' + $objectPattern + ')\s+(?:AS\s+)?(?<alias>' + $identifier + ')'
-    foreach ($m in [regex]::Matches($code, $fromPattern)) {
-        $aliasName = Normalize-Identifier $m.Groups['alias'].Value
-        if ($keywords -contains $aliasName.ToUpperInvariant()) { continue }
-        $obj = Split-ObjectName $m.Groups['obj'].Value
+    # Resolve aliases declared after FROM/JOIN. If an alias is reused, do not guess its scope.
+    $aliases = @{}
+    $ambiguousAliases = @{}
+    $sourcePattern = '(?is)\b(?:FROM|JOIN)\s+(?<obj>' + $objectName + ')(?:\s+(?:AS\s+)?(?<alias>' + $identifier + '))?'
+    foreach ($m in [regex]::Matches($code, $sourcePattern)) {
+        $obj = Parse-Name $m.Groups['obj'].Value
         if (-not $obj.Valid) { continue }
-        if ($aliasMap.ContainsKey($aliasName)) { $aliasAmbiguous[$aliasName] = $true }
-        else { $aliasMap[$aliasName] = $obj }
+        if ($cteNames.ContainsKey($obj.Name.ToLowerInvariant())) { continue }
+        $alias = ''
+        if ($m.Groups['alias'].Success) { $alias = Identifier-Value $m.Groups['alias'].Value }
+        if (-not $alias -or $reserved -contains $alias.ToUpperInvariant()) { $alias = $obj.Name }
+        $key = $alias.ToLowerInvariant()
+        if ($aliases.ContainsKey($key) -and (($aliases[$key].Schema + '.' + $aliases[$key].Name) -ne ($obj.Schema + '.' + $obj.Name))) {
+            $ambiguousAliases[$key] = $true
+        } else { $aliases[$key] = $obj }
     }
 
-    $columnPattern = '(?<qual>' + $identifier + ')\s*\.\s*(?<col>' + $identifier + ')'
-    foreach ($m in [regex]::Matches($code, $columnPattern)) {
-        $qualifier = Normalize-Identifier $m.Groups['qual'].Value
-        $column = Normalize-Identifier $m.Groups['col'].Value
-        if ($aliasMap.ContainsKey($qualifier)) {
-            if ($aliasAmbiguous.ContainsKey($qualifier)) {
-                $manual.Add([pscustomobject]@{ File = $file.Name; Line = ($code.Substring(0,$m.Index).ToCharArray() | Where-Object { $_ -eq "`n" }).Count + 1; Reason = "Alias '$qualifier' aparece em escopos distintos; conferir coluna '$column'." })
-                continue
-            }
-            $obj = $aliasMap[$qualifier]
-            $refs.Add([pscustomobject]@{ FileIndex = $fileIndex; File = $file.Name; Line = ($code.Substring(0,$m.Index).ToCharArray() | Where-Object { $_ -eq "`n" }).Count + 1; Kind = 'COLUMN'; Schema = $obj.Schema; Object = $obj.Name; Column = $column })
+    # Relation references. A relation may be a table, view, or synonym; the generated SQL checks all three.
+    $relationPattern = '(?i)\b(?:FROM|JOIN|INTO|UPDATE|REFERENCES|MERGE\s+INTO|DELETE\s+FROM)\s+(?<obj>' + $objectName + ')'
+    foreach ($m in [regex]::Matches($code, $relationPattern)) {
+        $obj = Parse-Name $m.Groups['obj'].Value
+        $line = ($code.Substring(0, $m.Index).Split("`n")).Count
+        if (-not $obj.Valid) { Add-Manual $file.Name $line 'Nome de objeto com mais partes ou formato não reconhecido.'; continue }
+        if ($obj.Name.StartsWith('#') -or $obj.Name.StartsWith('@')) { continue }
+        if ($cteNames.ContainsKey($obj.Name.ToLowerInvariant())) { continue }
+        if ($m.Value -match '(?i)^UPDATE\s+' -and -not $m.Groups['obj'].Value.Contains('.') -and $aliases.ContainsKey($obj.Name.ToLowerInvariant())) {
+            $updateSource = $aliases[$obj.Name.ToLowerInvariant()]
+            if ($updateSource.Name -ine $obj.Name) { continue }
+        }
+        $afterName = $code.Substring([Math]::Min($code.Length, $m.Index + $m.Length)).TrimStart()
+        if ($afterName.StartsWith('(')) { continue }
+        $full = ($obj.Schema + '.' + $obj.Name).ToLowerInvariant()
+        if ($knownFunctions.ContainsKey($full)) { Add-Dependency 'function' '' ($obj.Schema + '.' + $obj.Name) $file.Name $line $m.Index }
+        elseif ($knownSynonyms.ContainsKey($full)) { Add-Dependency 'synonym' '' ($obj.Schema + '.' + $obj.Name) $file.Name $line $m.Index }
+        elseif ($knownTables.ContainsKey($full)) { Add-Dependency 'tabela' '' ($obj.Schema + '.' + $obj.Name) $file.Name $line $m.Index }
+        elseif ($knownViews.ContainsKey($full)) { Add-Dependency 'view' '' ($obj.Schema + '.' + $obj.Name) $file.Name $line $m.Index }
+        else { Add-Dependency 'objeto' '' ($obj.Schema + '.' + $obj.Name) $file.Name $line $m.Index }
+    }
+
+    # Procedure calls (EXEC schema.proc). Built-in/system calls are excluded.
+    $execPattern = '(?i)\bEXEC(?:UTE)?\s+(?:@[A-Za-z_][\w$]*\s*=\s*)?(?<obj>' + $objectName + ')'
+    foreach ($m in [regex]::Matches($code, $execPattern)) {
+        $obj = Parse-Name $m.Groups['obj'].Value
+        if (-not $obj.Valid -or $obj.Name.StartsWith('@')) { continue }
+        if ($reserved -contains $obj.Name.ToUpperInvariant()) { continue }
+        if ($obj.Schema -ieq 'sys' -or ($obj.Name -match '^sp_' -and -not $m.Groups['obj'].Value.Contains('.'))) { continue }
+        $line = ($code.Substring(0, $m.Index).Split("`n")).Count
+        Add-Dependency 'procedure' '' ($obj.Schema + '.' + $obj.Name) $file.Name $line $m.Index
+    }
+
+    # Sequence references.
+    foreach ($m in [regex]::Matches($code, '(?i)\bNEXT\s+VALUE\s+FOR\s+(?<obj>' + $objectName + ')')) {
+        $obj = Parse-Name $m.Groups['obj'].Value
+        $line = ($code.Substring(0, $m.Index).Split("`n")).Count
+        if ($obj.Valid) { Add-Dependency 'sequence' '' ($obj.Schema + '.' + $obj.Name) $file.Name $line $m.Index }
+        else { Add-Manual $file.Name $line 'Referência de sequence não reconhecida.' }
+    }
+
+    # ALTER/DROP targets are dependencies because the object must already exist.
+    $ddlTargetPattern = '(?i)\b(?<action>ALTER|DROP)\s+(?<kind>TABLE|VIEW|PROCEDURE|PROC|FUNCTION|SEQUENCE|SYNONYM)\s+(?:IF\s+EXISTS\s+)?(?<obj>' + $objectName + ')'
+    foreach ($m in [regex]::Matches($code, $ddlTargetPattern)) {
+        $obj = Parse-Name $m.Groups['obj'].Value
+        $line = ($code.Substring(0, $m.Index).Split("`n")).Count
+        if (-not $obj.Valid) { Add-Manual $file.Name $line 'Alvo de ALTER/DROP não reconhecido.'; continue }
+        $kind = $m.Groups['kind'].Value.ToUpperInvariant()
+        $type = switch -Regex ($kind) {
+            '^TABLE$' { 'tabela'; break }
+            '^VIEW$' { 'view'; break }
+            '^(PROCEDURE|PROC)$' { 'procedure'; break }
+            '^FUNCTION$' { 'function'; break }
+            '^SEQUENCE$' { 'sequence'; break }
+            '^SYNONYM$' { 'synonym'; break }
+        }
+        Add-Dependency $type '' ($obj.Schema + '.' + $obj.Name) $file.Name $line $m.Index
+        if ($m.Groups['action'].Value -ieq 'DROP') {
+            $dropEvents.Add([pscustomobject]@{ FileIndex=$fileIndex; Line=$line; Position=$m.Index; Schema=$obj.Schema; Name=$obj.Name; Kind=$kind; Action='DROP'; File=$file.Name })
         }
     }
 
-    $refPattern = '(?i)\b(?:FROM|JOIN|INTO|UPDATE|REFERENCES|EXEC(?:UTE)?|MERGE\s+INTO|DELETE\s+FROM)\s+(?<obj>' + $objectPattern + ')'
-    foreach ($m in [regex]::Matches($code, $refPattern)) {
-        $obj = Split-ObjectName $m.Groups['obj'].Value
-        $lineNo = ($code.Substring(0,$m.Index).ToCharArray() | Where-Object { $_ -eq "`n" }).Count + 1
-        if (-not $obj.Valid) {
-            $manual.Add([pscustomobject]@{ File = $file.Name; Line = $lineNo; Reason = 'Referência de quatro partes/servidor remoto ou identificador não reconhecido.' })
+    # User-defined scalar/table functions called by name. Built-ins are ignored.
+    $functionPattern = '(?i)(?<fn>' + $objectName + ')\s*\('
+    foreach ($m in [regex]::Matches($code, $functionPattern)) {
+        $rawName = $m.Groups['fn'].Value
+        $obj = Parse-Name $rawName
+        if (-not $obj.Valid -or $builtins -contains $obj.Name.ToUpperInvariant()) { continue }
+        if ($obj.Name.StartsWith('@') -or $obj.Name.StartsWith('#')) { continue }
+        $prefixStart = [Math]::Max(0, $m.Index - 120)
+        $prefix = $code.Substring($prefixStart, $m.Index - $prefixStart)
+        if ($prefix -match '(?i)\bCREATE\s+(?:OR\s+ALTER\s+)?(?:TABLE|FUNCTION)\s*$') { continue }
+        $full = ($obj.Schema + '.' + $obj.Name).ToLowerInvariant()
+        $explicitSchema = $rawName.Contains('.')
+        if ($explicitSchema -or $knownFunctions.ContainsKey($full)) {
+            $line = ($code.Substring(0, $m.Index).Split("`n")).Count
+            Add-Dependency 'function' '' ($obj.Schema + '.' + $obj.Name) $file.Name $line $m.Index
+        }
+    }
+
+    # Alias.column and schema.object.column references.
+    $threePart = '(?<schema>' + $identifier + ')\s*\.\s*(?<obj>' + $identifier + ')\s*\.\s*(?<col>' + $identifier + ')'
+    $threePartMatches = @([regex]::Matches($code, $threePart))
+    foreach ($m in $threePartMatches) {
+        $schema = Identifier-Value $m.Groups['schema'].Value
+        $obj = Identifier-Value $m.Groups['obj'].Value
+        $col = Identifier-Value $m.Groups['col'].Value
+        if ($schema -ieq 'sys' -or $schema -ieq 'information_schema') { continue }
+        $line = ($code.Substring(0, $m.Index).Split("`n")).Count
+        Add-Dependency 'coluna' ($schema + '.' + $obj) $col $file.Name $line $m.Index
+    }
+    $twoPart = '(?<qual>' + $identifier + ')\s*\.\s*(?<col>' + $identifier + ')'
+    foreach ($m in [regex]::Matches($code, $twoPart)) {
+        $insideThreePart = $false
+        foreach ($three in $threePartMatches) {
+            if ($m.Index -ge $three.Index -and ($m.Index + $m.Length) -le ($three.Index + $three.Length)) { $insideThreePart = $true; break }
+        }
+        if ($insideThreePart) { continue }
+        $qual = Identifier-Value $m.Groups['qual'].Value
+        $col = Identifier-Value $m.Groups['col'].Value
+        $key = $qual.ToLowerInvariant()
+        if ($ambiguousAliases.ContainsKey($key)) {
+            $line = ($code.Substring(0, $m.Index).Split("`n")).Count
+            Add-Manual $file.Name $line "Alias '$qual' é ambíguo entre escopos; conferir a coluna '$col'."
             continue
         }
-        if ($cteNames.ContainsKey($obj.Name)) { continue }
-        if ($obj.Name.StartsWith('#')) { continue }
-        if ($obj.Name -match '^(?i:SELECT|VALUES|SET|OPENJSON|OPENXML|STRING_SPLIT|UNNEST)$') { continue }
-        $refs.Add([pscustomobject]@{ FileIndex = $fileIndex; File = $file.Name; Line = $lineNo; Kind = 'OBJECT'; Schema = $obj.Schema; Object = $obj.Name; Column = '' })
+        if ($aliases.ContainsKey($key)) {
+            $src = $aliases[$key]
+            $line = ($code.Substring(0, $m.Index).Split("`n")).Count
+            Add-Dependency 'coluna' ($src.Schema + '.' + $src.Name) $col $file.Name $line $m.Index
+        }
     }
 
     if ($code -match '(?i)\bSELECT\s+(?!\*)') {
-        # Unqualified columns cannot be resolved safely without a full T-SQL AST and query-scope model.
-        $manual.Add([pscustomobject]@{ File = $file.Name; Line = 1; Reason = 'Consultas SELECT podem conter colunas sem alias que este analisador conservador não resolve; revisar suas referências de coluna.' })
+        $line = ($code.Substring(0, $code.IndexOf('SELECT',[System.StringComparison]::OrdinalIgnoreCase)).Split("`n")).Count
+        Add-Manual $file.Name $line 'Revisar colunas sem qualificação por alias: não é seguro associá-las automaticamente a uma tabela/view.'
+    }
+    if ($code -match '(?i)\bALTER\s+(?:TABLE|VIEW|PROCEDURE|PROC|FUNCTION|SEQUENCE|SYNONYM)\b|\bDROP\s+(?:TABLE|VIEW|PROCEDURE|PROC|FUNCTION|SEQUENCE|SYNONYM)\b') {
+        Add-Manual $file.Name 1 'ALTER/DROP pode mudar a disponibilidade de dependências; revisar a sequência manualmente.'
+    }
+    if ($code -match '(?i)\b[A-Za-z_][\w$]*\s*\.\s*[A-Za-z_][\w$]*\s*\.\s*[A-Za-z_][\w$]*\s*\.\s*[A-Za-z_][\w$]*\b') {
+        Add-Manual $file.Name 1 'Referência de quatro partes/servidor remoto exige validação manual.'
+    }
+    if ($code -match '(?i)\b(?:INSERT\s+INTO|UPDATE)\b') {
+        Add-Manual $file.Name 1 'Revisar colunas de INSERT/UPDATE que não estejam qualificadas por alias.'
     }
 }
 
-# Deduplicate repeated references but preserve file order and source locations.
-$refs = @($refs | Sort-Object FileIndex, File, Line, Kind, Schema, Object, Column -Unique)
-$allRows = New-Object System.Collections.Generic.List[string]
-foreach ($r in $refs) {
-    $priorObject = $false; $priorColumn = $false
-    foreach ($mo in $modelObjects) {
-        if ($mo.FileIndex -ge $r.FileIndex) { continue }
-        if ($mo.Name -ieq $r.Object -and (($mo.Schema -ieq $r.Schema) -or (-not $r.Schema -and -not $mo.Schema))) {
-            $priorObject = $true
-            if ($r.Kind -eq 'COLUMN' -and ($mo.Columns | Where-Object { $_ -ieq $r.Column })) { $priorColumn = $true }
-        }
+$events = New-Object System.Collections.Generic.List[object]
+foreach ($decl in $declaredObjects) {
+    $events.Add([pscustomobject]@{ FileIndex=$decl.FileIndex; Line=$decl.Line; Position=$decl.Position; Schema=$decl.Schema; Name=$decl.Name; Kind=$decl.Kind; Action='CREATE'; File=$files[$decl.FileIndex].Name; Columns=$decl.Columns; ColumnsParsed=$decl.ColumnsParsed })
+}
+foreach ($drop in $dropEvents) { $events.Add($drop) }
+
+# Determine the model state at the first reference to each dependency.
+$outputDependencies = foreach ($d in $dependencies) {
+    $refFull = if ($d.Type -eq 'coluna') { $d.Parent } else { $d.Name }
+    $expectedKinds = switch ($d.Type) {
+        'tabela' { @('TABLE') }
+        'view' { @('VIEW') }
+        'procedure' { @('PROCEDURE','PROC') }
+        'function' { @('FUNCTION') }
+        'sequence' { @('SEQUENCE') }
+        'synonym' { @('SYNONYM') }
+        'objeto' { @('TABLE','VIEW','SYNONYM','FUNCTION') }
+        'coluna' { @('TABLE','VIEW') }
+        default { @() }
     }
-    $allRows.Add(('({0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}, {8})' -f $r.FileIndex, (ConvertTo-SqlLiteral $r.File), $r.Line, (ConvertTo-SqlLiteral $r.Kind), (ConvertTo-SqlLiteral $r.Schema), (ConvertTo-SqlLiteral $r.Object), (ConvertTo-SqlLiteral $r.Column), [int]$priorObject, [int]$priorColumn))
+    $priorEvents = @($events | Where-Object {
+        (($_.Schema + '.' + $_.Name) -ieq $refFull) -and
+        ($expectedKinds -contains $_.Kind) -and
+        (($_.FileIndex -lt $d.FileIndex) -or ($_.FileIndex -eq $d.FileIndex -and $_.Position -lt $d.Position))
+    } | Sort-Object FileIndex, Position)
+    $state = 'BANCO'; $modelFile = ''; $modelLine = $null; $detail = ''
+    if ($priorEvents.Count -gt 0) {
+        $last = $priorEvents[-1]
+        $modelFile = $last.File; $modelLine = $last.Line
+        if ($last.Action -eq 'DROP') {
+            $state = 'REMOVIDO'
+            $detail = 'Objeto removido antes desta referência.'
+        } elseif ($d.Type -eq 'coluna') {
+            if ($last.Kind -eq 'TABLE' -and $last.ColumnsParsed) {
+                if ($last.Columns | Where-Object { $_ -ieq $d.Name }) { $state = 'PREVISTO' }
+                else { $state = 'MANUAL'; $detail = 'Coluna não encontrada na declaração da tabela criada; verificar ALTER TABLE e a definição.' }
+            } else {
+                $state = 'MANUAL'
+                $detail = 'O objeto é criado antes do uso, mas suas colunas não foram modeladas com segurança.'
+            }
+        } else { $state = 'PREVISTO' }
+    }
+    [pscustomobject]@{ Type=$d.Type; Parent=$d.Parent; Name=$d.Name; File=$d.File; Line=$d.Line; Position=$d.Position; FileIndex=$d.FileIndex; State=$state; ModelFile=$modelFile; ModelLine=$modelLine; Detail=$detail }
 }
 
-$builder = New-Object System.Text.StringBuilder
-[void]$builder.AppendLine('-- Verificacao somente leitura: consulta metadados visiveis e retorna status por referencia.')
-[void]$builder.AppendLine('-- Nao executa os scripts originais nem cria/alter objetos permanentes.')
-if ($allRows.Count -gt 0) {
-    [void]$builder.AppendLine(';WITH refs(file_order, file_name, line_no, ref_kind, schema_name, object_name, column_name, model_object, model_column) AS (')
-    [void]$builder.AppendLine('    SELECT * FROM (VALUES')
-    [void]$builder.AppendLine('        ' + ($allRows -join ",`r`n        "))
-    [void]$builder.AppendLine('    ) v(file_order, file_name, line_no, ref_kind, schema_name, object_name, column_name, model_object, model_column)')
-    [void]$builder.AppendLine(')')
-    [void]$builder.AppendLine('SELECT r.file_name AS arquivo, r.line_no AS linha, r.ref_kind AS tipo,')
-    [void]$builder.AppendLine('       CASE WHEN r.schema_name = N'''' THEN NULL ELSE r.schema_name END AS [schema], r.object_name AS objeto, NULLIF(r.column_name,N'''') AS coluna,')
-    [void]$builder.AppendLine('       CASE')
-    [void]$builder.AppendLine('         WHEN r.ref_kind = N''OBJECT'' AND r.model_object = 1 THEN N''SUCESSO (objeto criado por script anterior)'')')
-    [void]$builder.AppendLine('         WHEN r.ref_kind = N''OBJECT'' AND EXISTS (SELECT 1 FROM sys.objects o JOIN sys.schemas s ON s.schema_id=o.schema_id WHERE o.name=r.object_name AND (r.schema_name=N'''' OR s.name=r.schema_name)) THEN N''SUCESSO''')
-    [void]$builder.AppendLine('         WHEN r.ref_kind = N''OBJECT'' THEN N''ANALISE MANUAL (inexistente ou metadados sem visibilidade)'')')
-    [void]$builder.AppendLine('         WHEN r.ref_kind = N''COLUMN'' AND r.model_column = 1 THEN N''SUCESSO (coluna criada por script anterior)'')')
-    [void]$builder.AppendLine('         WHEN EXISTS (SELECT 1 FROM sys.objects o JOIN sys.schemas s ON s.schema_id=o.schema_id JOIN sys.columns c ON c.object_id=o.object_id WHERE o.name=r.object_name AND c.name=r.column_name AND (r.schema_name=N'''' OR s.name=r.schema_name)) THEN N''SUCESSO''')
-    [void]$builder.AppendLine('         WHEN EXISTS (SELECT 1 FROM sys.objects o JOIN sys.schemas s ON s.schema_id=o.schema_id WHERE o.name=r.object_name AND (r.schema_name=N'''' OR s.name=r.schema_name)) THEN N''FALHA (objeto visivel, coluna ausente)'')')
-    [void]$builder.AppendLine('         ELSE N''ANALISE MANUAL (objeto inexistente ou metadados sem visibilidade)'' END AS resultado')
-    [void]$builder.AppendLine('FROM refs r ORDER BY r.file_order, r.file_name, r.line_no, r.ref_kind, r.object_name, r.column_name;')
-} else {
-    [void]$builder.AppendLine("SELECT N'Nenhuma referencia estatica reconhecida' AS resultado;")
+# One INSERT per distinct dependency. Object names without schema are normalized to dbo above.
+$insertLines = foreach ($d in $outputDependencies) {
+    $modelLineSql = if ($null -eq $d.ModelLine) { 'NULL' } else { [string]$d.ModelLine }
+    "INSERT INTO @Dependencias (tipoobjeto, paiobjeto, nomeobjeto, arquivo_ref, linha_ref, ordem_ref, estado_modelo, arquivo_modelo, linha_modelo, detalhe_modelo) VALUES (" + (Sql-Literal $d.Type) + ', ' + (Sql-Literal $d.Parent) + ', ' + (Sql-Literal $d.Name) + ', ' + (Sql-Literal $d.File) + ', ' + $d.Line + ', ' + $d.FileIndex + ', ' + (Sql-Literal $d.State) + ', ' + $(if ($d.ModelFile) { Sql-Literal $d.ModelFile } else { 'NULL' }) + ', ' + $modelLineSql + ', ' + $(if ($d.Detail) { Sql-Literal $d.Detail } else { 'NULL' }) + ');'
 }
+
+$sql = New-Object System.Text.StringBuilder
+[void]$sql.AppendLine('-- Gerado por Gerar-Validacao.ps1. Consulta somente metadados; nao executa os scripts originais.')
+[void]$sql.AppendLine('DECLARE @Dependencias TABLE')
+[void]$sql.AppendLine('(')
+[void]$sql.AppendLine('    tipoobjeto VARCHAR(30),')
+[void]$sql.AppendLine('    paiobjeto  VARCHAR(257),')
+[void]$sql.AppendLine('    nomeobjeto VARCHAR(257),')
+[void]$sql.AppendLine('    arquivo_ref VARCHAR(260),')
+[void]$sql.AppendLine('    linha_ref INT,')
+[void]$sql.AppendLine('    ordem_ref INT,')
+[void]$sql.AppendLine('    estado_modelo VARCHAR(20),')
+[void]$sql.AppendLine('    arquivo_modelo VARCHAR(260),')
+[void]$sql.AppendLine('    linha_modelo INT,')
+[void]$sql.AppendLine('    detalhe_modelo VARCHAR(500)')
+[void]$sql.AppendLine(');')
+[void]$sql.AppendLine('')
+foreach ($line in $insertLines) { [void]$sql.AppendLine($line) }
+if ($dependencies.Count -eq 0) { [void]$sql.AppendLine('-- Nenhuma dependencia estatica reconhecida.') }
+[void]$sql.AppendLine('')
+[void]$sql.AppendLine('SELECT d.tipoobjeto, d.paiobjeto, d.nomeobjeto, d.arquivo_ref, d.linha_ref,')
+[void]$sql.AppendLine('       tipo_encontrado = catalogo.type_desc,')
+[void]$sql.AppendLine('       existe = CASE')
+[void]$sql.AppendLine("         WHEN d.estado_modelo = 'PREVISTO' THEN 'PREVISTO EM ' + d.arquivo_modelo + ' (linha ' + CONVERT(VARCHAR(10), d.linha_modelo) + ')' ")
+[void]$sql.AppendLine("         WHEN d.estado_modelo = 'REMOVIDO' THEN 'FALHA: removido em ' + d.arquivo_modelo + ' (linha ' + CONVERT(VARCHAR(10), d.linha_modelo) + ')' ")
+[void]$sql.AppendLine("         WHEN d.estado_modelo = 'MANUAL' THEN 'ANALISE MANUAL: ' + d.detalhe_modelo ")
+[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'coluna' AND EXISTS (SELECT 1 FROM sys.columns c WHERE c.object_id = OBJECT_ID(d.paiobjeto) AND c.name = d.nomeobjeto) THEN 'OK'")
+[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'coluna' AND EXISTS (SELECT 1 FROM sys.objects o WHERE o.object_id = OBJECT_ID(d.paiobjeto) AND o.type = 'SN') THEN 'ANALISE MANUAL: colunas de sinonimo dependem do objeto de destino'")
+[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'coluna' AND EXISTS (SELECT 1 FROM sys.objects o WHERE o.object_id = OBJECT_ID(d.paiobjeto)) THEN 'ATENCAO: COLUNA AUSENTE OU SEM VISIBILIDADE'")
+[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'tabela' AND EXISTS (SELECT 1 FROM sys.objects o WHERE o.object_id = OBJECT_ID(d.nomeobjeto) AND o.type = 'U') THEN 'OK'")
+[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'view' AND EXISTS (SELECT 1 FROM sys.objects o WHERE o.object_id = OBJECT_ID(d.nomeobjeto) AND o.type = 'V') THEN 'OK'")
+[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'procedure' AND EXISTS (SELECT 1 FROM sys.objects o WHERE o.object_id = OBJECT_ID(d.nomeobjeto) AND o.type IN ('P','PC')) THEN 'OK'")
+[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'function' AND EXISTS (SELECT 1 FROM sys.objects o WHERE o.object_id = OBJECT_ID(d.nomeobjeto) AND o.type IN ('FN','IF','TF','FS','FT','AF')) THEN 'OK'")
+[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'sequence' AND EXISTS (SELECT 1 FROM sys.objects o WHERE o.object_id = OBJECT_ID(d.nomeobjeto) AND o.type = 'SO') THEN 'OK'")
+[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'synonym' AND EXISTS (SELECT 1 FROM sys.objects o WHERE o.object_id = OBJECT_ID(d.nomeobjeto) AND o.type = 'SN') THEN 'OK'")
+[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'objeto' AND EXISTS (SELECT 1 FROM sys.objects o WHERE o.object_id = OBJECT_ID(d.nomeobjeto) AND o.type IN ('U','V','SN')) THEN 'OK'")
+[void]$sql.AppendLine("         ELSE 'ATENCAO! NAO EXISTE OU NAO ESTA VISIVEL' END")
+[void]$sql.AppendLine('FROM @Dependencias d')
+[void]$sql.AppendLine('OUTER APPLY (SELECT TOP (1) o.type_desc FROM sys.objects o WHERE o.object_id = OBJECT_ID(CASE WHEN d.tipoobjeto = ''coluna'' THEN d.paiobjeto ELSE d.nomeobjeto END)) catalogo')
+[void]$sql.AppendLine('ORDER BY d.tipoobjeto, d.paiobjeto, d.nomeobjeto;')
+
 if ($manual.Count -gt 0) {
-    [void]$builder.AppendLine('')
-    [void]$builder.AppendLine('-- Itens que a analise estatica nao resolveu: revisar manualmente.')
-    [void]$builder.AppendLine('SELECT * FROM (VALUES')
-    $manualRows = foreach ($m in $manual) { '(' + (ConvertTo-SqlLiteral $m.File) + ', ' + $m.Line + ', ' + (ConvertTo-SqlLiteral $m.Reason) + ')' }
-    [void]$builder.AppendLine('    ' + ($manualRows -join ",`r`n    "))
-    [void]$builder.AppendLine(') v(arquivo, linha, motivo) ORDER BY arquivo, linha;')
+    [void]$sql.AppendLine('')
+    [void]$sql.AppendLine('-- REFERENCIAS QUE EXIGEM ANALISE MANUAL')
+    [void]$sql.AppendLine('SELECT * FROM (VALUES')
+    $manualSql = foreach ($m in $manual) { '(' + (Sql-Literal $m.File) + ', ' + $m.Line + ', ' + (Sql-Literal $m.Reason) + ')' }
+    [void]$sql.AppendLine('    ' + ($manualSql -join ",`r`n    "))
+    [void]$sql.AppendLine(') AS revisao(arquivo, linha, motivo) ORDER BY arquivo, linha;')
 }
 
-[System.IO.File]::WriteAllText($outputPath, $builder.ToString(), (New-Object System.Text.UTF8Encoding($true)))
+[System.IO.File]::WriteAllText($outputPath, $sql.ToString(), (New-Object System.Text.UTF8Encoding($true)))
 Write-Output "Arquivos lidos em ordem alfabetica: $($files.Count)"
-Write-Output "Referencias estaticas reconhecidas: $($refs.Count)"
-Write-Output "Itens para revisao manual: $($manual.Count)"
-Write-Output "SQL somente leitura gerado: $outputPath"
+Write-Output "Dependencias inseridas: $($outputDependencies.Count)"
+Write-Output "Pontos para analise manual: $($manual.Count)"
+Write-Output "SQL gerado: $outputPath"

@@ -1,19 +1,23 @@
-# Validador local de dependências SQL Server
+# Gerador de verificações de dependências SQL Server
 
-Execute PowerShell 5.1 a partir da pasta que contém os arquivos `.sql`:
+## Como usar
+
+Coloque `Gerar-Validacao.ps1` na pasta dos scripts `.sql` e execute-o no PowerShell 5.1. A pasta atual do terminal não importa:
 
 ```powershell
-& 'C:\caminho\ValidadorSql\Gerar-Validacao.ps1'
+.\Gerar-Validacao.ps1
 ```
 
-O gerador lê os `.sql` da pasta atual em ordem alfabética e cria `VerificarDependencias_Gerado.sql` nela. O arquivo gerado não é incluído na leitura seguinte. O PowerShell não se conecta ao banco e não requer ScriptDom.
+O PowerShell lê os arquivos `.sql` na pasta em que ele próprio está, em ordem alfabética, e cria `VerificarDependencias_Gerado.sql` ali. O arquivo gerado fica excluído da leitura nas execuções seguintes. O PowerShell não se conecta ao banco e não requer instalações adicionais.
 
-Execute o SQL gerado manualmente no banco de desenvolvimento. Ele consulta `sys.objects`, `sys.schemas` e `sys.columns` e retorna linhas com SUCESSO, FALHA ou ANALISE MANUAL. Não executa o conteúdo original dos scripts e não cria/alter objetos permanentes.
+Abra o SQL gerado no SSMS e execute-o no banco que deseja verificar. Ele insere as dependências identificadas em `@Dependencias` e consulta os catálogos `sys.objects` e `sys.columns`. O SQL não executa os scripts originais nem cria ou altera objetos permanentes. A saída distingue dependências encontradas no banco, previstas em uma criação anterior, removidas antes do uso, ausentes/sem visibilidade e itens para análise manual.
 
-## Escopo e cautelas
+O schema omitido é preenchido como `dbo`. Colunas qualificadas por alias são associadas à tabela/view resolvida. Referências a objetos usados como fonte de dados são classificadas pelo DDL encontrado nos arquivos quando possível; quando o tipo não é conhecido até consultar o banco, aparecem como `objeto` e a consulta aceita tabela, view ou sinônimo.
 
-O analisador local reconhece referências comuns em `FROM`, `JOIN`, `INTO`, `UPDATE`, `REFERENCES`, `EXEC`, `MERGE` e `DELETE FROM`, além de referências `alias.coluna` quando consegue associar o alias. Modela colunas declaradas em `CREATE TABLE` para referências em arquivos posteriores.
+Quando o analisador reconhece que uma dependência será criada por um arquivo anterior (ou por uma linha anterior no mesmo arquivo), o SQL gerado informa `PREVISTO EM <arquivo>` e não consulta o catálogo atual para essa referência. Para colunas, só marca essa condição quando consegue ler a lista de colunas de um `CREATE TABLE`; se não conseguir, pede análise manual. Um `DROP` anterior à referência resulta em falha prevista. O alvo de um `CREATE` não é tratado como dependência externa; os alvos de `ALTER` e `DROP` são verificados.
 
-É um analisador conservador e sem o parser oficial ScriptDom. Ele não consegue garantir a extração de toda forma válida de T-SQL. Registra para análise manual SQL dinâmico, SELECTs com colunas não qualificadas e DDL cujo efeito não modela completamente (como ALTER/DROP de objetos). A verificação de catálogo também não distingue objeto inexistente de metadados ocultos por permissões; esses casos aparecem como análise manual.
+## Cobertura e limitações
 
-Assim, SUCESSO vale apenas para a referência reconhecida e mostrada na saída. Antes de usar o resultado para qualquer decisão, revise todos os itens ANALISE MANUAL e o conteúdo do SQL gerado.
+O gerador é um analisador leve baseado em padrões T-SQL, não o parser oficial do SQL Server. Reconhece referências comuns em `FROM`, `JOIN`, `INTO`, `UPDATE`, `REFERENCES`, `EXEC`, `NEXT VALUE FOR`, chamadas de função e alvos de `ALTER`/`DROP`.
+
+SQL dinâmico, colunas sem qualificação, aliases ambíguos, referências remotas e alterações cujo efeito dependa da ordem são listados para análise manual. Em especial, `ALTER TABLE` não é simulado como atualização completa da lista de colunas. A saída também não consegue distinguir objeto inexistente de metadados ocultos pela permissão da conta; essa condição aparece como “não existe ou não está visível”. `PREVISTO EM` significa que o arquivo declara a criação antes do uso; não prova que a instrução de criação será bem-sucedida. Revise os itens manuais antes de considerar a validação concluída.
