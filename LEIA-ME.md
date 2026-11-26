@@ -18,6 +18,6 @@ Quando o analisador reconhece que uma dependência será criada por um arquivo a
 
 ## Cobertura e limitações
 
-O gerador é um analisador leve baseado em padrões T-SQL, não o parser oficial do SQL Server. Reconhece referências comuns em `FROM`, `JOIN`, `INTO`, `UPDATE`, `REFERENCES`, `EXEC`, `NEXT VALUE FOR`, chamadas de função e alvos de `ALTER`/`DROP`.
+O gerador é um analisador leve baseado em padrões T-SQL, não o parser oficial do SQL Server. Reconhece referências comuns em `FROM`, `JOIN`, `INTO`, `UPDATE`, `REFERENCES`, `EXEC`, `NEXT VALUE FOR`, chamadas de função e alvos de `ALTER`/`DROP`. Hints de tabela no formato legado, como `tabela (NOLOCK)`, não são classificados como chamadas de função.
 
 SQL dinâmico, colunas sem qualificação, aliases ambíguos, referências remotas e alterações cujo efeito dependa da ordem são listados para análise manual. Em especial, `ALTER TABLE` não é simulado como atualização completa da lista de colunas. A saída também não consegue distinguir objeto inexistente de metadados ocultos pela permissão da conta; essa condição aparece como “não existe ou não está visível”. `PREVISTO EM` significa que o arquivo declara a criação antes do uso; não prova que a instrução de criação será bem-sucedida. Revise os itens manuais antes de considerar a validação concluída.

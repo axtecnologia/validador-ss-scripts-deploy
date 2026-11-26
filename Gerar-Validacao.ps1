@@ -184,7 +184,8 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
             if ($updateSource.Name -ine $obj.Name) { continue }
         }
         $afterName = $code.Substring([Math]::Min($code.Length, $m.Index + $m.Length)).TrimStart()
-        if ($afterName.StartsWith('(')) { continue }
+        $legacyTableHint = $afterName -match '^\(\s*(?i:NOLOCK|INDEX|HOLDLOCK|UPDLOCK|TABLOCK|TABLOCKX|READPAST|ROWLOCK|PAGLOCK|XLOCK|NOEXPAND)\b'
+        if ($afterName.StartsWith('(') -and -not $legacyTableHint) { continue }
         $full = ($obj.Schema + '.' + $obj.Name).ToLowerInvariant()
         if ($knownFunctions.ContainsKey($full)) { Add-Dependency 'function' '' ($obj.Schema + '.' + $obj.Name) $file.Name $line $m.Index }
         elseif ($knownSynonyms.ContainsKey($full)) { Add-Dependency 'synonym' '' ($obj.Schema + '.' + $obj.Name) $file.Name $line $m.Index }
@@ -240,6 +241,8 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
         $obj = Parse-Name $rawName
         if (-not $obj.Valid -or $builtins -contains $obj.Name.ToUpperInvariant()) { continue }
         if ($obj.Name.StartsWith('@') -or $obj.Name.StartsWith('#')) { continue }
+        $functionSuffix = $code.Substring([Math]::Min($code.Length, $m.Groups['fn'].Index + $m.Groups['fn'].Length)).TrimStart()
+        if ($functionSuffix -match '^\(\s*(?i:NOLOCK|INDEX|HOLDLOCK|UPDLOCK|TABLOCK|TABLOCKX|READPAST|ROWLOCK|PAGLOCK|XLOCK|NOEXPAND)\b') { continue }
         $prefixStart = [Math]::Max(0, $m.Index - 120)
         $prefix = $code.Substring($prefixStart, $m.Index - $prefixStart)
         if ($prefix -match '(?i)\bCREATE\s+(?:OR\s+ALTER\s+)?(?:TABLE|FUNCTION)\s*$') { continue }
