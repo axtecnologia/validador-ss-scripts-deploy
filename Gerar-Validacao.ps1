@@ -172,7 +172,7 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
     }
 
     # Relation references. A relation may be a table, view, or synonym; the generated SQL checks all three.
-    $relationPattern = '(?i)\b(?:INSERT(?:\s+INTO)?|FROM|JOIN|INTO|UPDATE|REFERENCES|MERGE\s+INTO|DELETE\s+FROM)\s+(?<obj>' + $objectName + ')'
+    $relationPattern = '(?i)\b(?:INSERT(?:\s+INTO)?|FROM|JOIN|INTO|UPDATE\s+STATISTICS|UPDATE(?!\s+STATISTICS\b)|REFERENCES|MERGE\s+INTO|DELETE\s+FROM)\s+(?<obj>' + $objectName + ')'
     foreach ($m in [regex]::Matches($code, $relationPattern)) {
         $obj = Parse-Name $m.Groups['obj'].Value
         $line = ($code.Substring(0, $m.Index).Split("`n")).Count
