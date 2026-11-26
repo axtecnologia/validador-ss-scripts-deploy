@@ -1,4 +1,4 @@
-# Executar no PowerShell 5.1. Os arquivos são lidos da pasta deste .ps1.
+# Executar no PowerShell 5.1. Os arquivos sao lidos da pasta deste .ps1.
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $outputName = 'VerificarDependencias_Gerado.sql'
@@ -148,10 +148,10 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
 
     # Dynamic SQL strings and unresolved control-built SQL require human review.
     if ($withoutComments -match '(?is)\bsp_executesql\b|\bEXEC(?:UTE)?\s*(?:\(|@)|\bEXEC(?:UTE)?\s+[^\s;]+\s*\+') {
-        Add-Manual $file.Name 1 'SQL dinamico/EXEC construído; referências podem depender de valores em tempo de execução.'
+        Add-Manual $file.Name 1 'SQL dinamico/EXEC construido; referencias podem depender de valores em tempo de execucao.'
     }
     if ($code -match '(?is)\bEXEC(?:UTE)?\s*\(') {
-        Add-Manual $file.Name 1 'EXEC com expressão entre parênteses não foi expandido; revisar o SQL dinâmico.'
+        Add-Manual $file.Name 1 'EXEC com expressao entre parenteses nao foi expandido; revisar o SQL dinamico.'
     }
 
     # Resolve aliases declared after FROM/JOIN. If an alias is reused, do not guess its scope.
@@ -172,11 +172,11 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
     }
 
     # Relation references. A relation may be a table, view, or synonym; the generated SQL checks all three.
-    $relationPattern = '(?i)\b(?:FROM|JOIN|INTO|UPDATE|REFERENCES|MERGE\s+INTO|DELETE\s+FROM)\s+(?<obj>' + $objectName + ')'
+    $relationPattern = '(?i)\b(?:INSERT(?:\s+INTO)?|FROM|JOIN|INTO|UPDATE|REFERENCES|MERGE\s+INTO|DELETE\s+FROM)\s+(?<obj>' + $objectName + ')'
     foreach ($m in [regex]::Matches($code, $relationPattern)) {
         $obj = Parse-Name $m.Groups['obj'].Value
         $line = ($code.Substring(0, $m.Index).Split("`n")).Count
-        if (-not $obj.Valid) { Add-Manual $file.Name $line 'Nome de objeto com mais partes ou formato não reconhecido.'; continue }
+        if (-not $obj.Valid) { Add-Manual $file.Name $line 'Nome de objeto com mais partes ou formato nao reconhecido.'; continue }
         if ($obj.Name.StartsWith('#') -or $obj.Name.StartsWith('@')) { continue }
         if ($cteNames.ContainsKey($obj.Name.ToLowerInvariant())) { continue }
         if ($m.Value -match '(?i)^UPDATE\s+' -and -not $m.Groups['obj'].Value.Contains('.') -and $aliases.ContainsKey($obj.Name.ToLowerInvariant())) {
@@ -185,7 +185,8 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
         }
         $afterName = $code.Substring([Math]::Min($code.Length, $m.Index + $m.Length)).TrimStart()
         $legacyTableHint = $afterName -match '^\(\s*(?i:NOLOCK|INDEX|HOLDLOCK|UPDLOCK|TABLOCK|TABLOCKX|READPAST|ROWLOCK|PAGLOCK|XLOCK|NOEXPAND)\b'
-        if ($afterName.StartsWith('(') -and -not $legacyTableHint) { continue }
+        $insertTarget = $m.Value -match '(?i)^INSERT(?:\s+INTO)?\s+'
+        if ($afterName.StartsWith('(') -and -not $legacyTableHint -and -not $insertTarget) { continue }
         $full = ($obj.Schema + '.' + $obj.Name).ToLowerInvariant()
         if ($knownFunctions.ContainsKey($full)) { Add-Dependency 'function' '' ($obj.Schema + '.' + $obj.Name) $file.Name $line $m.Index }
         elseif ($knownSynonyms.ContainsKey($full)) { Add-Dependency 'synonym' '' ($obj.Schema + '.' + $obj.Name) $file.Name $line $m.Index }
@@ -210,7 +211,7 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
         $obj = Parse-Name $m.Groups['obj'].Value
         $line = ($code.Substring(0, $m.Index).Split("`n")).Count
         if ($obj.Valid) { Add-Dependency 'sequence' '' ($obj.Schema + '.' + $obj.Name) $file.Name $line $m.Index }
-        else { Add-Manual $file.Name $line 'Referência de sequence não reconhecida.' }
+        else { Add-Manual $file.Name $line 'Referencia de sequence nao reconhecida.' }
     }
 
     # ALTER/DROP targets are dependencies because the object must already exist.
@@ -218,7 +219,7 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
     foreach ($m in [regex]::Matches($code, $ddlTargetPattern)) {
         $obj = Parse-Name $m.Groups['obj'].Value
         $line = ($code.Substring(0, $m.Index).Split("`n")).Count
-        if (-not $obj.Valid) { Add-Manual $file.Name $line 'Alvo de ALTER/DROP não reconhecido.'; continue }
+        if (-not $obj.Valid) { Add-Manual $file.Name $line 'Alvo de ALTER/DROP nao reconhecido.'; continue }
         $kind = $m.Groups['kind'].Value.ToUpperInvariant()
         $type = switch -Regex ($kind) {
             '^TABLE$' { 'tabela'; break }
@@ -245,7 +246,8 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
         if ($functionSuffix -match '^\(\s*(?i:NOLOCK|INDEX|HOLDLOCK|UPDLOCK|TABLOCK|TABLOCKX|READPAST|ROWLOCK|PAGLOCK|XLOCK|NOEXPAND)\b') { continue }
         $prefixStart = [Math]::Max(0, $m.Index - 120)
         $prefix = $code.Substring($prefixStart, $m.Index - $prefixStart)
-        if ($prefix -match '(?i)\bCREATE\s+(?:OR\s+ALTER\s+)?(?:TABLE|FUNCTION)\s*$') { continue }
+        if ($prefix -match '(?is)\bINSERT\s+(?:INTO\s+)?$|\bMERGE\s+INTO\s*$|\bUPDATE\s*$') { continue }
+        if ($prefix -match '(?i)\b(?:CREATE|ALTER)\s+(?:OR\s+ALTER\s+)?(?:TABLE|FUNCTION|PROCEDURE|PROC|VIEW)\s*$') { continue }
         $full = ($obj.Schema + '.' + $obj.Name).ToLowerInvariant()
         $explicitSchema = $rawName.Contains('.')
         if ($explicitSchema -or $knownFunctions.ContainsKey($full)) {
@@ -277,7 +279,7 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
         $key = $qual.ToLowerInvariant()
         if ($ambiguousAliases.ContainsKey($key)) {
             $line = ($code.Substring(0, $m.Index).Split("`n")).Count
-            Add-Manual $file.Name $line "Alias '$qual' é ambíguo entre escopos; conferir a coluna '$col'."
+            Add-Manual $file.Name $line "Alias '$qual' e ambiguo entre escopos; conferir a coluna '$col'."
             continue
         }
         if ($aliases.ContainsKey($key)) {
@@ -289,16 +291,16 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
 
     if ($code -match '(?i)\bSELECT\s+(?!\*)') {
         $line = ($code.Substring(0, $code.IndexOf('SELECT',[System.StringComparison]::OrdinalIgnoreCase)).Split("`n")).Count
-        Add-Manual $file.Name $line 'Revisar colunas sem qualificação por alias: não é seguro associá-las automaticamente a uma tabela/view.'
+        Add-Manual $file.Name $line 'Revisar colunas sem qualificacao por alias: nao e seguro associa-las automaticamente a uma tabela/view.'
     }
     if ($code -match '(?i)\bALTER\s+(?:TABLE|VIEW|PROCEDURE|PROC|FUNCTION|SEQUENCE|SYNONYM)\b|\bDROP\s+(?:TABLE|VIEW|PROCEDURE|PROC|FUNCTION|SEQUENCE|SYNONYM)\b') {
-        Add-Manual $file.Name 1 'ALTER/DROP pode mudar a disponibilidade de dependências; revisar a sequência manualmente.'
+        Add-Manual $file.Name 1 'ALTER/DROP pode mudar a disponibilidade de dependencias; revisar a sequencia manualmente.'
     }
     if ($code -match '(?i)\b[A-Za-z_][\w$]*\s*\.\s*[A-Za-z_][\w$]*\s*\.\s*[A-Za-z_][\w$]*\s*\.\s*[A-Za-z_][\w$]*\b') {
-        Add-Manual $file.Name 1 'Referência de quatro partes/servidor remoto exige validação manual.'
+        Add-Manual $file.Name 1 'Referencia de quatro partes/servidor remoto exige validacao manual.'
     }
     if ($code -match '(?i)\b(?:INSERT\s+INTO|UPDATE)\b') {
-        Add-Manual $file.Name 1 'Revisar colunas de INSERT/UPDATE que não estejam qualificadas por alias.'
+        Add-Manual $file.Name 1 'Revisar colunas de INSERT/UPDATE que nao estejam qualificadas por alias.'
     }
 }
 
@@ -333,14 +335,14 @@ $outputDependencies = foreach ($d in $dependencies) {
         $modelFile = $last.File; $modelLine = $last.Line
         if ($last.Action -eq 'DROP') {
             $state = 'REMOVIDO'
-            $detail = 'Objeto removido antes desta referência.'
+            $detail = 'Objeto removido antes desta referencia.'
         } elseif ($d.Type -eq 'coluna') {
             if ($last.Kind -eq 'TABLE' -and $last.ColumnsParsed) {
                 if ($last.Columns | Where-Object { $_ -ieq $d.Name }) { $state = 'PREVISTO' }
-                else { $state = 'MANUAL'; $detail = 'Coluna não encontrada na declaração da tabela criada; verificar ALTER TABLE e a definição.' }
+                else { $state = 'MANUAL'; $detail = 'Coluna nao encontrada na declaracao da tabela criada; verificar ALTER TABLE e a definicao.' }
             } else {
                 $state = 'MANUAL'
-                $detail = 'O objeto é criado antes do uso, mas suas colunas não foram modeladas com segurança.'
+                $detail = 'O objeto e criado antes do uso, mas suas colunas nao foram modeladas com seguranca.'
             }
         } else { $state = 'PREVISTO' }
     }
@@ -378,19 +380,25 @@ if ($dependencies.Count -eq 0) { [void]$sql.AppendLine('-- Nenhuma dependencia e
 [void]$sql.AppendLine("         WHEN d.estado_modelo = 'PREVISTO' THEN 'PREVISTO EM ' + d.arquivo_modelo + ' (linha ' + CONVERT(VARCHAR(10), d.linha_modelo) + ')' ")
 [void]$sql.AppendLine("         WHEN d.estado_modelo = 'REMOVIDO' THEN 'FALHA: removido em ' + d.arquivo_modelo + ' (linha ' + CONVERT(VARCHAR(10), d.linha_modelo) + ')' ")
 [void]$sql.AppendLine("         WHEN d.estado_modelo = 'MANUAL' THEN 'ANALISE MANUAL: ' + d.detalhe_modelo ")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'coluna' AND EXISTS (SELECT 1 FROM sys.columns c WHERE c.object_id = OBJECT_ID(d.paiobjeto) AND c.name = d.nomeobjeto) THEN 'OK'")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'coluna' AND EXISTS (SELECT 1 FROM sys.objects o WHERE o.object_id = OBJECT_ID(d.paiobjeto) AND o.type = 'SN') THEN 'ANALISE MANUAL: colunas de sinonimo dependem do objeto de destino'")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'coluna' AND EXISTS (SELECT 1 FROM sys.objects o WHERE o.object_id = OBJECT_ID(d.paiobjeto)) THEN 'ATENCAO: COLUNA AUSENTE OU SEM VISIBILIDADE'")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'tabela' AND EXISTS (SELECT 1 FROM sys.objects o WHERE o.object_id = OBJECT_ID(d.nomeobjeto) AND o.type = 'U') THEN 'OK'")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'view' AND EXISTS (SELECT 1 FROM sys.objects o WHERE o.object_id = OBJECT_ID(d.nomeobjeto) AND o.type = 'V') THEN 'OK'")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'procedure' AND EXISTS (SELECT 1 FROM sys.objects o WHERE o.object_id = OBJECT_ID(d.nomeobjeto) AND o.type IN ('P','PC')) THEN 'OK'")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'function' AND EXISTS (SELECT 1 FROM sys.objects o WHERE o.object_id = OBJECT_ID(d.nomeobjeto) AND o.type IN ('FN','IF','TF','FS','FT','AF')) THEN 'OK'")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'sequence' AND EXISTS (SELECT 1 FROM sys.objects o WHERE o.object_id = OBJECT_ID(d.nomeobjeto) AND o.type = 'SO') THEN 'OK'")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'synonym' AND EXISTS (SELECT 1 FROM sys.objects o WHERE o.object_id = OBJECT_ID(d.nomeobjeto) AND o.type = 'SN') THEN 'OK'")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'objeto' AND EXISTS (SELECT 1 FROM sys.objects o WHERE o.object_id = OBJECT_ID(d.nomeobjeto) AND o.type IN ('U','V','SN')) THEN 'OK'")
+[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'coluna' AND EXISTS (SELECT 1 FROM sys.columns c WHERE c.object_id = catalogo.object_id AND c.name = d.nomeobjeto) THEN 'OK'")
+[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'coluna' AND catalogo.type = 'SN' THEN 'ANALISE MANUAL: colunas de sinonimo dependem do objeto de destino'")
+[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'coluna' AND catalogo.object_id IS NOT NULL THEN 'ATENCAO: COLUNA AUSENTE OU SEM VISIBILIDADE'")
+[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'tabela' AND catalogo.type = 'U' THEN 'OK'")
+[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'view' AND catalogo.type = 'V' THEN 'OK'")
+[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'procedure' AND catalogo.type IN ('P','PC') THEN 'OK'")
+[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'function' AND catalogo.type IN ('FN','IF','TF','FS','FT','AF') THEN 'OK'")
+[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'sequence' AND catalogo.type = 'SO' THEN 'OK'")
+[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'synonym' AND catalogo.type = 'SN' THEN 'OK'")
+[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'objeto' AND catalogo.type IN ('U','V','SN') THEN 'OK'")
 [void]$sql.AppendLine("         ELSE 'ATENCAO! NAO EXISTE OU NAO ESTA VISIVEL' END")
 [void]$sql.AppendLine('FROM @Dependencias d')
-[void]$sql.AppendLine('OUTER APPLY (SELECT TOP (1) o.type_desc FROM sys.objects o WHERE o.object_id = OBJECT_ID(CASE WHEN d.tipoobjeto = ''coluna'' THEN d.paiobjeto ELSE d.nomeobjeto END)) catalogo')
+[void]$sql.AppendLine('OUTER APPLY (')
+[void]$sql.AppendLine('    SELECT TOP (1) o.object_id, o.type, o.type_desc')
+[void]$sql.AppendLine('    FROM sys.objects o')
+[void]$sql.AppendLine('    JOIN sys.schemas s ON s.schema_id = o.schema_id')
+[void]$sql.AppendLine('    WHERE s.name = PARSENAME(CASE WHEN d.tipoobjeto = ''coluna'' THEN d.paiobjeto ELSE d.nomeobjeto END, 2)')
+[void]$sql.AppendLine('      AND o.name = PARSENAME(CASE WHEN d.tipoobjeto = ''coluna'' THEN d.paiobjeto ELSE d.nomeobjeto END, 1)')
+[void]$sql.AppendLine(') catalogo')
 [void]$sql.AppendLine('ORDER BY d.tipoobjeto, d.paiobjeto, d.nomeobjeto;')
 
 if ($manual.Count -gt 0) {
