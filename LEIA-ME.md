@@ -8,6 +8,8 @@ Coloque `Gerar-Validacao.ps1` na pasta dos scripts `.sql` e execute-o no PowerSh
 .\Gerar-Validacao.ps1
 ```
 
+Para executar com dois cliques e manter a janela aberta para ler erros, use `Executar-Gerador.cmd` na mesma pasta.
+
 O PowerShell le os arquivos `.sql` na pasta em que ele proprio esta, em ordem alfabetica, e cria `VerificarDependencias_Gerado.sql` ali. O arquivo gerado fica excluido da leitura nas execucoes seguintes. O PowerShell nao se conecta ao banco e nao requer instalacoes adicionais.
 
 Abra o SQL gerado no SSMS e execute-o no banco que deseja verificar. Ele insere as dependencias identificadas em `@Dependencias` e consulta `sys.schemas`, `sys.objects` e `sys.columns`, comparando schema e nome explicitamente. O SQL nao executa os scripts originais nem cria ou altera objetos permanentes. A saida distingue dependencias encontradas no banco, previstas em uma criacao anterior, removidas antes do uso, ausentes/sem visibilidade e itens para analise manual.
