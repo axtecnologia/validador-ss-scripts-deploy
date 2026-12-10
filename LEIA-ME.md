@@ -1,28 +1,31 @@
-# SQL Server catalog verification generator
+# gerador de verificacao do catalogo do sql server
 
-## Workflow
+## fluxo
 
-This version is for running the verification after the deployment scripts have been applied.
+Este gerador deve ser executado depois que os scripts de implantacao forem aplicados.
 
-The Centura application passes the folder containing the `.sql` files to PowerShell. PowerShell scans those files in alphabetical order, extracts recognized `CREATE` and `ALTER` declarations, and generates `VerificarModelo_Gerado.sql` in the input folder. The generated SQL checks those declarations against SQL Server catalog views. It does not execute the source scripts and does not create or alter permanent database objects.
+O centura informa ao powershell o caminho da pasta e o nome do banco. O powershell le os arquivos `.sql` da pasta em ordem alfabetica, extrai declaracoes `create` e `alter` reconhecidas e cria `verificarModelo.sql` na pasta informada. O sql gerado comeca com `use [banco]` e `go`, consulta o catalogo do sql server e nao executa os arquivos de origem nem altera objetos permanentes.
 
-Example invocation from Centura or a command line:
+Exemplo de chamada pelo centura ou por linha de comando:
 
 ```text
-powershell.exe -NoLogo -File "C:\tools\Gerar-Validacao.ps1" -PastaScripts "C:\deploy\sql"
+powershell.exe -NoLogo -File "C:\tools\Gerar-Validacao.ps1" -pastaScripts "C:\deploy\sql" -bancoDados "segcen"
 ```
 
-For local use, place `Gerar-Validacao.ps1` beside the SQL files and run it without arguments in PowerShell 5.1. `Executar-Gerador.cmd` does this with a double-click and keeps the console open so errors remain visible.
+Para uso local, coloque `Gerar-Validacao.ps1` junto dos arquivos sql. Execute-o no powershell 5.1 com `-bancoDados "segcen"`. O caminho da pasta e opcional quando o script esta dentro dela. `Executar-Gerador.cmd` pede o banco e mantem a janela aberta para mostrar erros.
 
-## What is checked
+## verificacoes
 
-- Tables, views, triggers, sequences, procedures, functions, and synonyms.
-- Columns declared in `CREATE TABLE`, `ALTER TABLE ... ADD`, and `ALTER TABLE ... ALTER COLUMN` statements.
-- View output columns when they are explicitly listed in the view declaration or can be derived from simple SELECT expressions.
-- A trigger's parent table when the `ON schema.table` declaration is recognized.
+- Tabelas, views, triggers, sequences, procedures, funcoes e sinonimos.
+- Colunas declaradas em `create table`, `alter table ... ADD` e `alter table ... alter column`.
+- Colunas de saida de views quando estao explicitadas na declaracao ou podem ser extraidas de expressoes simples do `select`.
+- Tabela pai de triggers quando a declaracao `ON schema.tabela` e reconhecida.
 
-The output reports `OK`, a missing object/column, a type or parent mismatch, or a manual-review item. The check uses `sys.schemas`, `sys.objects`, `sys.columns`, and trigger metadata after the scripts have run.
+O resultado indica `ok`, objeto/coluna ausente, tipo ou tabela pai divergente, ou revisao manual. O sql consulta `sys.schemas`, `sys.objects`, `sys.columns` e metadados de triggers depois da aplicacao dos scripts.
 
-## Limits
+## limites
 
-The generator uses a lightweight T-SQL pattern reader because ScriptDom is not installed on the corporate machine. It does not cover every valid T-SQL grammar form. Complex view projections, uncommon DDL forms, database/server DDL triggers, and dynamic SQL may be listed for manual review or may need additional recognition rules. Review the generated SQL and all manual-review rows before relying on the result.
+O gerador usa leitura T-sql por padroes porque scriptdom nao esta instalado na maquina corporativa. Nem toda forma valida de T-sql e coberta. Projecoes complexas de views, DDL incomum, triggers de banco/servidor e sql dinamico podem exigir revisao manual. Revise o sql gerado e todos os itens manuais antes de confiar no resultado.
+
+
+

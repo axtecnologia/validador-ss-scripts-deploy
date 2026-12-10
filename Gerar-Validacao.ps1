@@ -1,17 +1,20 @@
 param(
-    [Parameter(Position = 0)] [string] $PastaScripts = $PSScriptRoot,
-    [string] $ArquivoSaida
+    [Parameter(Position = 0)] [string] $pastaScripts = $PSScriptRoot,
+    [Parameter(Position = 1)] [string] $bancoDados,
+    [string] $arquivoSaida
 )
 
 $ErrorActionPreference = 'Stop'
-$root = (Resolve-Path -LiteralPath $PastaScripts).Path
-$outputName = 'VerificarModelo_Gerado.sql'
-if (-not $ArquivoSaida) { $ArquivoSaida = Join-Path $root $outputName }
-$outputPath = [System.IO.Path]::GetFullPath($ArquivoSaida)
+if (-not $bancoDados) { $bancoDados = Read-Host 'informe o nome do banco de dados' }
+if (-not $bancoDados.Trim()) { throw 'o nome do banco de dados e obrigatorio.' }
+$root = (Resolve-Path -LiteralPath $pastaScripts).Path
+$outputName = 'verificarModelo.sql'
+if (-not $arquivoSaida) { $arquivoSaida = Join-Path $root $outputName }
+$outputPath = [System.IO.Path]::GetFullPath($arquivoSaida)
 $files = @(Get-ChildItem -LiteralPath $root -Filter '*.sql' -File |
     Where-Object { [System.IO.Path]::GetFullPath($_.FullName) -ne $outputPath } |
     Sort-Object Name)
-if ($files.Count -eq 0) { throw "No .sql files found in: $root" }
+if ($files.Count -eq 0) { throw "nenhum arquivo .sql encontrado em: $root" }
 
 $identifier = '(?:\[[^\]]+(?:\]\])?\]|"(?:""|[^"])*"|[A-Za-z_#@][\w$#@]*)'
 $objectName = "$identifier(?:\s*\.\s*$identifier){0,2}"
@@ -137,7 +140,7 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
     foreach ($match in [regex]::Matches($code, $createPattern)) {
         $obj = Parse-Name $match.Groups['obj'].Value
         $line = Line-At $code $match.Index
-        if (-not $obj.Valid) { Add-Manual $file.Name $line 'CREATE target name format is not supported.'; continue }
+        if (-not $obj.Valid) { Add-Manual $file.Name $line 'formato do nome alvo de create nao reconhecido.'; continue }
         $kind = $match.Groups['kind'].Value.ToUpperInvariant()
         $type = switch ($kind) {
             'TABLE' { 'tabela' }
@@ -145,21 +148,21 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
             'TRIGGER' { 'trigger' }
             'SEQUENCE' { 'sequence' }
             { $_ -in 'PROCEDURE','PROC' } { 'procedure' }
-            'FUNCTION' { 'function' }
-            'SYNONYM' { 'synonym' }
+            'FUNCTION' { 'funcao' }
+            'SYNONYM' { 'sinonimo' }
         }
         $parentSchema = ''; $parentName = ''
         if ($kind -eq 'TRIGGER') {
             $afterName = $code.Substring([Math]::Min($code.Length, $match.Index + $match.Length))
             if ($afterName -match '(?is)^\s*ON\s+(?:DATABASE|ALL\s+SERVER)\b') {
-                Add-Manual $file.Name $line 'Database/server DDL trigger scope requires manual catalog review.'
+                Add-Manual $file.Name $line 'trigger de banco/servidor precisa de revisao manual no catalogo.'
                 Add-Row 'trigger_ddl' '' $obj.Name '' '' '' $file.Name $line
                 continue
             }
             if ($afterName -match ('(?is)^\s*ON\s+(?<parent>' + $objectName + ')')) {
                 $parent = Parse-Name $Matches.parent
                 if ($parent.Valid) { $parentSchema = $parent.Schema; $parentName = $parent.Name }
-                else { Add-Manual $file.Name $line 'Trigger parent object could not be parsed.' }
+                else { Add-Manual $file.Name $line 'objeto pai do trigger nao foi reconhecido.' }
             }
         }
         Add-Row $type $obj.Schema $obj.Name $parentSchema $parentName '' $file.Name $line
@@ -171,7 +174,7 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
                 foreach ($column in (Get-ColumnNames $body.Content)) {
                     Add-Row 'coluna' $obj.Schema $column $obj.Schema $obj.Name $column $file.Name $line
                 }
-            } else { Add-Manual $file.Name $line 'CREATE TABLE columns could not be parsed.' }
+            } else { Add-Manual $file.Name $line 'colunas do create table nao puderam ser interpretadas.' }
         }
 
         if ($kind -eq 'VIEW') {
@@ -189,7 +192,7 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
             }
             if ($null -ne $explicitColumns) {
                 foreach ($column in $explicitColumns) { Add-Row 'coluna' $obj.Schema $column $obj.Schema $obj.Name $column $file.Name $line }
-            } else { Add-Manual $file.Name $line 'View found, but output columns could not be derived safely.' }
+            } else { Add-Manual $file.Name $line 'colunas de saida da view nao puderam ser identificadas com seguranca.' }
         }
     }
 
@@ -197,7 +200,7 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
     foreach ($match in [regex]::Matches($code, $alterObjectPattern)) {
         $obj = Parse-Name $match.Groups['obj'].Value
         $line = Line-At $code $match.Index
-        if (-not $obj.Valid) { Add-Manual $file.Name $line 'ALTER target name format is not supported.'; continue }
+        if (-not $obj.Valid) { Add-Manual $file.Name $line 'formato do nome alvo de alter nao reconhecido.'; continue }
         $kind = $match.Groups['kind'].Value.ToUpperInvariant()
         $type = switch ($kind) {
             'TABLE' { 'tabela' }
@@ -205,12 +208,12 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
             'TRIGGER' { 'trigger' }
             'SEQUENCE' { 'sequence' }
             { $_ -in 'PROCEDURE','PROC' } { 'procedure' }
-            'FUNCTION' { 'function' }
+            'FUNCTION' { 'funcao' }
         }
         if ($kind -eq 'TRIGGER') {
             $alterTail = $code.Substring([Math]::Min($code.Length, $match.Index + $match.Length))
             if ($alterTail -match '(?is)^\s*ON\s+(?:DATABASE|ALL\s+SERVER)\b') {
-                Add-Manual $file.Name $line 'Database/server DDL trigger scope requires manual catalog review.'
+                Add-Manual $file.Name $line 'trigger de banco/servidor precisa de revisao manual no catalogo.'
                 Add-Row 'trigger_ddl' '' $obj.Name '' '' '' $file.Name $line
                 continue
             }
@@ -227,8 +230,8 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
                 $column = Identifier-Value $Matches.column
                 Add-Row 'coluna' $obj.Schema $column $obj.Schema $obj.Name $column $file.Name $line
             } elseif ($tail -match '(?is)^\s+DROP\s+COLUMN\b') {
-                Add-Manual $file.Name $line 'DROP COLUMN is not checked as a present catalog object.'
-            } else { Add-Manual $file.Name $line 'ALTER TABLE detected; changed columns or constraints may need manual review.' }
+                Add-Manual $file.Name $line 'drop column nao e verificado como coluna existente no catalogo.'
+            } else { Add-Manual $file.Name $line 'alter table identificado; revisar manualmente colunas ou restricoes alteradas.' }
         }
         if ($kind -eq 'VIEW') {
             $tail = $code.Substring($match.Index + $match.Length)
@@ -237,31 +240,34 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
                 $viewCols = Get-ViewColumns $tail ($asMatch.Index + 2)
                 if ($viewCols.Parsed) {
                     foreach ($column in $viewCols.Columns) { Add-Row 'coluna' $obj.Schema $column $obj.Schema $obj.Name $column $file.Name $line }
-                } else { Add-Manual $file.Name $line 'ALTER VIEW output columns could not be derived safely.' }
+                } else { Add-Manual $file.Name $line 'colunas de saida do alter view nao puderam ser identificadas com seguranca.' }
             }
         }
     }
 
-    # A synonym's declared name is checked as an object; remote or external base names are not resolved here.
+    # o nome do sinonimo e verificado; destinos remotos ou externos ficam para revisao manual.
     if ($code -match '(?i)\bCREATE\s+SYNONYM\b') {
         if ($code -match '(?i)\bCREATE\s+SYNONYM\b[^;]+\bFOR\s+[^\s;]+\.[^\s;]+\.[^\s;]+\.[^\s;]+') {
-            Add-Manual $file.Name 1 'Synonym base name is remote or four-part; review its target manually.'
+            Add-Manual $file.Name 1 'o destino do sinonimo e remoto ou tem quatro partes; revisar manualmente.'
         }
     }
 }
 
 $sql = New-Object System.Text.StringBuilder
-[void]$sql.AppendLine('-- Generated after applying the source SQL files. Reads SQL Server catalog metadata only.')
-[void]$sql.AppendLine('DECLARE @Objetos TABLE')
+$databaseQuoted = '[' + $bancoDados.Replace(']', ']]') + ']'
+[void]$sql.AppendLine('use ' + $databaseQuoted)
+[void]$sql.AppendLine('go')
+[void]$sql.AppendLine('-- gerado apos aplicar os arquivos sql; consulta somente os metadados do catalogo.')
+[void]$sql.AppendLine('declare @objetos table')
 [void]$sql.AppendLine('(')
-[void]$sql.AppendLine('    tipoobjeto VARCHAR(20) NOT NULL,')
-[void]$sql.AppendLine('    schemaobjeto SYSNAME NOT NULL,')
-[void]$sql.AppendLine('    nomeobjeto SYSNAME NOT NULL,')
-[void]$sql.AppendLine('    esquemapai SYSNAME NULL,')
-[void]$sql.AppendLine('    objetopai SYSNAME NULL,')
-[void]$sql.AppendLine('    nomecoluna SYSNAME NULL,')
-[void]$sql.AppendLine('    arquivo NVARCHAR(260) NOT NULL,')
-[void]$sql.AppendLine('    linha INT NOT NULL')
+[void]$sql.AppendLine('    tipoObjeto varchar(20) not null,')
+[void]$sql.AppendLine('    schemaObjeto sysname not null,')
+[void]$sql.AppendLine('    nomeObjeto sysname not null,')
+[void]$sql.AppendLine('    schemaPai sysname null,')
+[void]$sql.AppendLine('    objetoPai sysname null,')
+[void]$sql.AppendLine('    nomeColuna sysname null,')
+[void]$sql.AppendLine('    arquivo nvarchar(260) not null,')
+[void]$sql.AppendLine('    linha int not null')
 [void]$sql.AppendLine(');')
 [void]$sql.AppendLine('')
 foreach ($row in $rows) {
@@ -269,57 +275,59 @@ foreach ($row in $rows) {
     $parentName = if ($row.ParentName) { Sql-Literal $row.ParentName } else { 'NULL' }
     $column = if ($row.Column) { Sql-Literal $row.Column } else { 'NULL' }
     $values = (Sql-Literal $row.Type) + ', ' + (Sql-Literal $row.Schema) + ', ' + (Sql-Literal $row.Name) + ', ' + $parentSchema + ', ' + $parentName + ', ' + $column + ', ' + (Sql-Literal $row.File) + ', ' + $row.Line
-    [void]$sql.AppendLine('INSERT INTO @Objetos (tipoobjeto, schemaobjeto, nomeobjeto, esquemapai, objetopai, nomecoluna, arquivo, linha) VALUES (' + $values + ');')
+    [void]$sql.AppendLine('insert into @objetos (tipoObjeto, schemaObjeto, nomeObjeto, schemaPai, objetoPai, nomeColuna, arquivo, linha) values (' + $values + ');')
 }
-if ($rows.Count -eq 0) { [void]$sql.AppendLine('-- No CREATE/ALTER declarations were recognized.') }
+if ($rows.Count -eq 0) { [void]$sql.AppendLine('-- nenhuma declaracao create/alter foi reconhecida.') }
 [void]$sql.AppendLine('')
-[void]$sql.AppendLine('SELECT d.tipoobjeto, d.schemaobjeto, d.nomeobjeto, d.esquemapai, d.objetopai, d.nomecoluna, d.arquivo, d.linha,')
-[void]$sql.AppendLine('       catalogo.type_desc AS tipo_encontrado,')
-[void]$sql.AppendLine('       CASE')
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'coluna' AND catalogo.object_id IS NULL THEN 'PARENT OBJECT NOT FOUND OR NOT VISIBLE'")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'coluna' AND catalogo.type NOT IN ('U','V') THEN 'PARENT OBJECT HAS WRONG TYPE'")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'coluna' AND coluna.column_id IS NOT NULL THEN 'OK'")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'coluna' THEN 'COLUMN NOT FOUND OR NOT VISIBLE'")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'tabela' AND catalogo.type = 'U' THEN 'OK'")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'view' AND catalogo.type = 'V' THEN 'OK'")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'trigger' AND catalogo.type = 'TR' AND (d.objetopai IS NULL OR trigger_parent.object_id IS NOT NULL) THEN 'OK'")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'trigger_ddl' THEN 'MANUAL REVIEW: DATABASE/SERVER DDL TRIGGER'")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'sequence' AND catalogo.type = 'SO' THEN 'OK'")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'procedure' AND catalogo.type IN ('P','PC') THEN 'OK'")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'function' AND catalogo.type IN ('FN','IF','TF','FS','FT','AF') THEN 'OK'")
-[void]$sql.AppendLine("         WHEN d.tipoobjeto = 'synonym' AND catalogo.type = 'SN' THEN 'OK'")
-[void]$sql.AppendLine("         WHEN catalogo.object_id IS NULL THEN 'OBJECT NOT FOUND OR NOT VISIBLE'")
-[void]$sql.AppendLine("         ELSE 'OBJECT EXISTS WITH DIFFERENT TYPE OR PARENT' END AS resultado")
-[void]$sql.AppendLine('FROM @Objetos d')
-[void]$sql.AppendLine('OUTER APPLY (')
-[void]$sql.AppendLine('    SELECT TOP (1) o.object_id, o.type, o.type_desc')
-[void]$sql.AppendLine('    FROM sys.objects o')
-[void]$sql.AppendLine('    JOIN sys.schemas s ON s.schema_id = o.schema_id')
-[void]$sql.AppendLine("    WHERE s.name = CASE WHEN d.tipoobjeto = 'coluna' THEN d.esquemapai ELSE d.schemaobjeto END")
-[void]$sql.AppendLine("      AND o.name = CASE WHEN d.tipoobjeto = 'coluna' THEN d.objetopai ELSE d.nomeobjeto END")
+[void]$sql.AppendLine('select d.tipoObjeto, d.schemaObjeto, d.nomeObjeto, d.schemaPai, d.objetoPai, d.nomeColuna, d.arquivo, d.linha,')
+[void]$sql.AppendLine('       lower(catalogo.type_desc) as tipoEncontrado,')
+[void]$sql.AppendLine('       case')
+[void]$sql.AppendLine("         when d.tipoObjeto = 'coluna' and catalogo.object_id is null then 'objeto pai nao localizado ou sem visibilidade'")
+[void]$sql.AppendLine("         when d.tipoObjeto = 'coluna' and lower(catalogo.type) not in ('u','v') then 'tipo incorreto para objeto pai'")
+[void]$sql.AppendLine("         when d.tipoObjeto = 'coluna' and coluna.column_id is not null then 'ok'")
+[void]$sql.AppendLine("         when d.tipoObjeto = 'coluna' then 'coluna nao localizada ou sem visibilidade'")
+[void]$sql.AppendLine("         when d.tipoObjeto = 'tabela' and lower(catalogo.type) = 'u' then 'ok'")
+[void]$sql.AppendLine("         when d.tipoObjeto = 'view' and lower(catalogo.type) = 'v' then 'ok'")
+[void]$sql.AppendLine("         when d.tipoObjeto = 'trigger' and lower(catalogo.type) = 'tr' and (d.objetoPai is null or triggerPai.object_id is not null) then 'ok'")
+[void]$sql.AppendLine("         when d.tipoObjeto = 'trigger_ddl' then 'revisao manual: trigger de banco ou servidor'")
+[void]$sql.AppendLine("         when d.tipoObjeto = 'sequence' and lower(catalogo.type) = 'so' then 'ok'")
+[void]$sql.AppendLine("         when d.tipoObjeto = 'procedure' and lower(catalogo.type) in ('p','pc') then 'ok'")
+[void]$sql.AppendLine("         when d.tipoObjeto = 'funcao' and lower(catalogo.type) in ('fn','if','tf','fs','ft','af') then 'ok'")
+[void]$sql.AppendLine("         when d.tipoObjeto = 'sinonimo' and lower(catalogo.type) = 'sn' then 'ok'")
+[void]$sql.AppendLine("         when catalogo.object_id is null then 'objeto nao localizado ou sem visibilidade'")
+[void]$sql.AppendLine("         else 'objeto localizado com tipo ou objeto pai diferente' end as resultado")
+[void]$sql.AppendLine('from @objetos d')
+[void]$sql.AppendLine('outer apply (')
+[void]$sql.AppendLine('    select top (1) o.object_id, o.type, o.type_desc')
+[void]$sql.AppendLine('    from sys.objects o')
+[void]$sql.AppendLine('    join sys.schemas s on s.schema_id = o.schema_id')
+[void]$sql.AppendLine("    where s.name = case when d.tipoObjeto = 'coluna' then d.schemaPai else d.schemaObjeto end")
+[void]$sql.AppendLine("      and o.name = case when d.tipoObjeto = 'coluna' then d.objetoPai else d.nomeObjeto end")
 [void]$sql.AppendLine(') catalogo')
-[void]$sql.AppendLine('OUTER APPLY (SELECT TOP (1) c.column_id FROM sys.columns c WHERE c.object_id = catalogo.object_id AND c.name = d.nomecoluna) coluna')
-[void]$sql.AppendLine('OUTER APPLY (')
-[void]$sql.AppendLine('    SELECT TOP (1) p.object_id')
-[void]$sql.AppendLine('    FROM sys.triggers t')
-[void]$sql.AppendLine('    JOIN sys.objects p ON p.object_id = t.parent_id')
-[void]$sql.AppendLine('    JOIN sys.schemas ps ON ps.schema_id = p.schema_id')
-[void]$sql.AppendLine('    WHERE t.object_id = catalogo.object_id')
-[void]$sql.AppendLine('      AND ps.name = d.esquemapai AND p.name = d.objetopai')
-[void]$sql.AppendLine(') trigger_parent')
-[void]$sql.AppendLine('ORDER BY d.arquivo, d.linha, d.tipoobjeto, d.schemaobjeto, d.nomeobjeto, d.nomecoluna;')
+[void]$sql.AppendLine('outer apply (select top (1) c.column_id from sys.columns c where c.object_id = catalogo.object_id and c.name = d.nomeColuna) coluna')
+[void]$sql.AppendLine('outer apply (')
+[void]$sql.AppendLine('    select top (1) p.object_id')
+[void]$sql.AppendLine('    from sys.triggers t')
+[void]$sql.AppendLine('    join sys.objects p on p.object_id = t.parent_id')
+[void]$sql.AppendLine('    join sys.schemas ps on ps.schema_id = p.schema_id')
+[void]$sql.AppendLine('    where t.object_id = catalogo.object_id')
+[void]$sql.AppendLine('      and ps.name = d.schemaPai and p.name = d.objetoPai')
+[void]$sql.AppendLine(') triggerPai')
+[void]$sql.AppendLine('order by d.arquivo, d.linha, d.tipoObjeto, d.schemaObjeto, d.nomeObjeto, d.nomeColuna;')
 
 if ($manual.Count -gt 0) {
     [void]$sql.AppendLine('')
-    [void]$sql.AppendLine('-- MANUAL REVIEW ITEMS')
-    [void]$sql.AppendLine('SELECT * FROM (VALUES')
+    [void]$sql.AppendLine('-- itens para revisao manual')
+    [void]$sql.AppendLine('select * from (values')
     $manualValues = foreach ($item in $manual) { '(' + (Sql-Literal $item.File) + ', ' + $item.Line + ', ' + (Sql-Literal $item.Reason) + ')' }
     [void]$sql.AppendLine('    ' + ($manualValues -join ",`r`n    "))
-    [void]$sql.AppendLine(') review_items(arquivo, linha, motivo) ORDER BY arquivo, linha;')
+    [void]$sql.AppendLine(') itensRevisao(arquivo, linha, motivo) order by arquivo, linha;')
 }
 
 [System.IO.File]::WriteAllText($outputPath, $sql.ToString(), (New-Object System.Text.UTF8Encoding($true)))
-Write-Output "SQL files scanned: $($files.Count)"
-Write-Output "Catalog entries generated: $($rows.Count)"
-Write-Output "Manual review items: $($manual.Count)"
-Write-Output "Generated SQL: $outputPath"
+Write-Output "arquivos sql lidos: $($files.Count)"
+Write-Output "itens de catalogo gerados: $($rows.Count)"
+Write-Output "itens para revisao manual: $($manual.Count)"
+Write-Output "sql gerado: $outputPath"
+
+
