@@ -18,7 +18,7 @@ switch ($ambienteNormalizado) {
     default { throw 'ambiente invalido. use desenvolvimento, homologacao ou producao.' }
 }
 $root = (Resolve-Path -LiteralPath $pastaScripts).Path
-$outputName = '99_auto_checkGMUD.sql'
+$outputName = '999_auto_checkGMUD.sql'
 $outputPath = [System.IO.Path]::GetFullPath((Join-Path $root $outputName))
 $files = @(Get-ChildItem -LiteralPath $root -Filter '*.sql' -File |
     Where-Object { [System.IO.Path]::GetFullPath($_.FullName) -ne $outputPath } |
@@ -350,8 +350,8 @@ if (Test-Path -LiteralPath $environmentPath) {
     New-Item -ItemType Directory -Path $environmentPath | Out-Null
 }
 
-$objectNames = @($rows | Where-Object { $_.Type -ne 'coluna' } | Select-Object -ExpandProperty Name -Unique)
-$orderItems = @($objectNames + $outputName | Sort-Object -Unique)
+$sourceFileNames = @($files | Select-Object -ExpandProperty Name)
+$orderItems = @($sourceFileNames + $outputName | Sort-Object -Unique)
 $scopeValues = @{
     'desenv' = @{
         'Global' = 'HDICENTRALDBH\DESENVHG'
@@ -377,7 +377,7 @@ foreach ($groupName in @('Hdi', 'Global', 'Santander')) {
     }
     Copy-Item -LiteralPath $outputPath -Destination $groupPath -Force
     [System.IO.File]::WriteAllLines((Join-Path $groupPath 'ordem.txt'), [string[]]$orderItems, (New-Object System.Text.UTF8Encoding($false)))
-    [System.IO.File]::WriteAllText((Join-Path $groupPath 'escopo.sql'), $scopeValues[$pastaAmbiente][$groupName], [System.Text.Encoding]::ASCII)
+    [System.IO.File]::WriteAllText((Join-Path $groupPath 'escopo.txt'), $scopeValues[$pastaAmbiente][$groupName], [System.Text.Encoding]::ASCII)
 }
 
 Write-Output "arquivos sql lidos: $($files.Count)"
