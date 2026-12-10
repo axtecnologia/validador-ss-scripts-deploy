@@ -1,16 +1,25 @@
 param(
     [Parameter(Position = 0)] [string] $pastaScripts = $PSScriptRoot,
     [Parameter(Position = 1)] [string] $bancoDados,
-    [string] $arquivoSaida
+    [Parameter(Position = 2)] [string] $ambiente
 )
 
 $ErrorActionPreference = 'Stop'
 if (-not $bancoDados) { $bancoDados = Read-Host 'informe o nome do banco de dados' }
 if (-not $bancoDados.Trim()) { throw 'o nome do banco de dados e obrigatorio.' }
+if (-not $ambiente) { $ambiente = Read-Host 'informe o ambiente: desenvolvimento, homologacao ou producao' }
+$ambiente = $ambiente.Trim()
+$ambienteNormalizado = $ambiente.Normalize([System.Text.NormalizationForm]::FormD)
+$ambienteNormalizado = [regex]::Replace($ambienteNormalizado, '\p{Mn}', '').ToLowerInvariant()
+switch ($ambienteNormalizado) {
+    'desenvolvimento' { $pastaAmbiente = 'desenv' }
+    'homologacao' { $pastaAmbiente = 'homolog' }
+    'producao' { $pastaAmbiente = 'prod' }
+    default { throw 'ambiente invalido. use desenvolvimento, homologacao ou producao.' }
+}
 $root = (Resolve-Path -LiteralPath $pastaScripts).Path
-$outputName = 'verificarModelo.sql'
-if (-not $arquivoSaida) { $arquivoSaida = Join-Path $root $outputName }
-$outputPath = [System.IO.Path]::GetFullPath($arquivoSaida)
+$outputName = '99_auto_checkGMUD.sql'
+$outputPath = [System.IO.Path]::GetFullPath((Join-Path $root $outputName))
 $files = @(Get-ChildItem -LiteralPath $root -Filter '*.sql' -File |
     Where-Object { [System.IO.Path]::GetFullPath($_.FullName) -ne $outputPath } |
     Sort-Object Name)
@@ -325,9 +334,56 @@ if ($manual.Count -gt 0) {
 }
 
 [System.IO.File]::WriteAllText($outputPath, $sql.ToString(), (New-Object System.Text.UTF8Encoding($true)))
+
+$environmentPath = [System.IO.Path]::GetFullPath((Join-Path $root $pastaAmbiente))
+if (-not $environmentPath.StartsWith($root.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw 'o caminho da pasta do ambiente esta fora da pasta parametrizada.'
+}
+if (Test-Path -LiteralPath $environmentPath) {
+    $environmentItem = Get-Item -LiteralPath $environmentPath -Force
+    if (-not $environmentItem.PSIsContainer) { throw "o caminho do ambiente existe e nao e uma pasta: $environmentPath" }
+    if (($environmentItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw 'a pasta do ambiente e um link; remova o link antes de executar.'
+    }
+    Get-ChildItem -LiteralPath $environmentPath -Force | Remove-Item -Recurse -Force
+} else {
+    New-Item -ItemType Directory -Path $environmentPath | Out-Null
+}
+
+$objectNames = @($rows | Where-Object { $_.Type -ne 'coluna' } | Select-Object -ExpandProperty Name -Unique)
+$orderItems = @($objectNames + $outputName | Sort-Object -Unique)
+$scopeValues = @{
+    'desenv' = @{
+        'Global' = 'HDICENTRALDBH\DESENVHG'
+        'Hdi' = 'HDICENTRALDBH\DESENVHDI'
+        'Santander' = 'HDICENTRALDBH\DESENVSND'
+    }
+    'homolog' = @{
+        'Global' = 'HDICENTRALDBH\GERLING'
+        'Hdi' = 'HDICENTRALDBH'
+        'Santander' = 'HDICENTRALDBH\SANTANDER'
+    }
+    'prod' = @{
+        'Global' = 'CENTRALHG'
+        'Hdi' = 'HDICENTRALDB'
+        'Santander' = 'PRODSTA'
+    }
+}
+foreach ($groupName in @('Hdi', 'Global', 'Santander')) {
+    $groupPath = Join-Path $environmentPath $groupName
+    New-Item -ItemType Directory -Path $groupPath -Force | Out-Null
+    foreach ($file in $files) {
+        Copy-Item -LiteralPath $file.FullName -Destination $groupPath -Force
+    }
+    Copy-Item -LiteralPath $outputPath -Destination $groupPath -Force
+    [System.IO.File]::WriteAllLines((Join-Path $groupPath 'ordem.txt'), [string[]]$orderItems, (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText((Join-Path $groupPath 'escopo.sql'), $scopeValues[$pastaAmbiente][$groupName], [System.Text.Encoding]::ASCII)
+}
+
 Write-Output "arquivos sql lidos: $($files.Count)"
 Write-Output "itens de catalogo gerados: $($rows.Count)"
 Write-Output "itens para revisao manual: $($manual.Count)"
 Write-Output "sql gerado: $outputPath"
+Write-Output "arquivos de ambiente gerados: $environmentPath"
 
 
