@@ -1,0 +1,24 @@
+Actions
+    Set nTamanho = SalStrLength(sCaminho)
+    Set nIndice = 0
+
+    While nIndice < nTamanho - 1
+        If SalStrMidX(sCaminho, nIndice, 2) = "//"
+            Return sCaminho
+
+        Set nIndice = nIndice + 1
+
+    Set sResultado = ""
+    Set nIndice = 0
+
+    While nIndice < nTamanho
+        Set sCaractere = SalStrMidX(sCaminho, nIndice, 1)
+
+        If sCaractere = "/"
+            Set sResultado = sResultado || "//"
+        Else
+            Set sResultado = sResultado || sCaractere
+
+        Set nIndice = nIndice + 1
+
+    Return sResultado
