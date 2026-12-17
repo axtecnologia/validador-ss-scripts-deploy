@@ -29,8 +29,10 @@ $identifier = '(?:\[[^\]]+(?:\]\])?\]|"(?:""|[^"])*"|[A-Za-z_#@][\w$#@]*)'
 $objectName = "$identifier(?:\s*\.\s*$identifier){0,2}"
 $rows = New-Object System.Collections.Generic.List[object]
 $manual = New-Object System.Collections.Generic.List[object]
+$rollbackObjects = New-Object System.Collections.Generic.List[object]
 $rowKeys = @{}
 $manualKeys = @{}
+$rollbackKeys = @{}
 
 function Sql-Literal([string] $value) { "N'" + $value.Replace("'", "''") + "'" }
 function Identifier-Value([string] $value) {
@@ -65,6 +67,14 @@ function Add-Manual([string] $file, [int] $line, [string] $reason) {
         $script:manual.Add([pscustomobject]@{ File=$file; Line=$line; Reason=$reason })
     }
 }
+function Add-RollbackObject([string] $type, [string] $schema, [string] $name, [string] $parentSchema, [string] $parentName, [string] $column, [string] $file, [int] $line) {
+    $key = (@($type,$schema,$name,$parentSchema,$parentName,$column) -join '|').ToLowerInvariant()
+    if (-not $script:rollbackKeys.ContainsKey($key)) {
+        $script:rollbackKeys[$key] = $true
+        $script:rollbackObjects.Add([pscustomobject]@{ Type=$type; Schema=$schema; Name=$name; ParentSchema=$parentSchema; ParentName=$parentName; Column=$column; File=$file; Line=$line })
+    }
+}
+function Quote-SqlIdentifier([string] $value) { '[' + $value.Replace(']', ']]') + ']' }
 function Read-BalancedContent([string] $text, [int] $openIndex) {
     if ($openIndex -lt 0 -or $openIndex -ge $text.Length -or $text[$openIndex] -ne '(') { return [pscustomobject]@{ Parsed=$false; Content=''; End=$openIndex } }
     $depth = 0; $start = $openIndex + 1
@@ -160,6 +170,7 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
             'FUNCTION' { 'funcao' }
             'SYNONYM' { 'sinonimo' }
         }
+        if ($type) { Add-RollbackObject $type $obj.Schema $obj.Name '' '' '' $file.Name $line }
         $parentSchema = ''; $parentName = ''
         if ($kind -eq 'TRIGGER') {
             $afterName = $code.Substring([Math]::Min($code.Length, $match.Index + $match.Length))
@@ -219,6 +230,7 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
             { $_ -in 'PROCEDURE','PROC' } { 'procedure' }
             'FUNCTION' { 'funcao' }
         }
+        if ($kind -ne 'TABLE' -and $type) { Add-RollbackObject $type $obj.Schema $obj.Name '' '' '' $file.Name $line }
         if ($kind -eq 'TRIGGER') {
             $alterTail = $code.Substring([Math]::Min($code.Length, $match.Index + $match.Length))
             if ($alterTail -match '(?is)^\s*ON\s+(?:DATABASE|ALL\s+SERVER)\b') {
@@ -234,10 +246,12 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
             if ($tail -match ('(?ims)^\s+ADD\s+(?<defs>.*?)(?=;|^\s*GO\b|^\s*(?:ALTER|CREATE|DROP|INSERT|UPDATE|DELETE|SELECT|EXEC)\b|\z)')) {
                 foreach ($column in (Get-ColumnNames $Matches.defs)) {
                     Add-Row 'coluna' $obj.Schema $column $obj.Schema $obj.Name $column $file.Name $line
+                    Add-RollbackObject 'coluna' $obj.Schema $column $obj.Schema $obj.Name $column $file.Name $line
                 }
             } elseif ($tail -match ('(?is)^\s+ALTER\s+COLUMN\s+(?<column>' + $identifier + ')\s+')) {
                 $column = Identifier-Value $Matches.column
                 Add-Row 'coluna' $obj.Schema $column $obj.Schema $obj.Name $column $file.Name $line
+                Add-Manual $file.Name $line 'alter column modifica dados ou definicao existente; rollback automatico nao consegue restaurar o estado anterior.'
             } elseif ($tail -match '(?is)^\s+DROP\s+COLUMN\b') {
                 Add-Manual $file.Name $line 'drop column nao e verificado como coluna existente no catalogo.'
             } else { Add-Manual $file.Name $line 'alter table identificado; revisar manualmente colunas ou restricoes alteradas.' }
@@ -335,6 +349,39 @@ if ($manual.Count -gt 0) {
 
 [System.IO.File]::WriteAllText($outputPath, $sql.ToString(), (New-Object System.Text.UTF8Encoding($true)))
 
+$rollbackName = '01_drop_artefatos.sql'
+$rollbackSql = New-Object System.Text.StringBuilder
+[void]$rollbackSql.AppendLine('use ' + $databaseQuoted)
+[void]$rollbackSql.AppendLine('go')
+[void]$rollbackSql.AppendLine('-- rollback gerado a partir dos CREATE/ALTER reconhecidos nos arquivos de origem.')
+$createdTables = @{}
+foreach ($item in $rollbackObjects) {
+    if ($item.Type -eq 'tabela') { $createdTables[($item.Schema + '|' + $item.Name).ToLowerInvariant()] = $true }
+}
+$rollbackPriority = @{ trigger=0; view=1; funcao=1; procedure=1; sinonimo=1; sequence=1; coluna=2; tabela=3 }
+$rollbackOrdered = @($rollbackObjects | Where-Object {
+    $_.Type -ne 'coluna' -or -not $createdTables.ContainsKey(($_.ParentSchema + '|' + $_.ParentName).ToLowerInvariant())
+} | Sort-Object @{ Expression={ $rollbackPriority[$_.Type] } }, @{ Expression={ $_.File }; Descending=$true }, @{ Expression={ $_.Line }; Descending=$true })
+foreach ($item in $rollbackOrdered) {
+    $qualified = (Quote-SqlIdentifier $item.Schema) + '.' + (Quote-SqlIdentifier $item.Name)
+    $qualifiedLiteral = Sql-Literal $qualified
+    switch ($item.Type) {
+        'tabela' { [void]$rollbackSql.AppendLine('if object_id(' + $qualifiedLiteral + ", N'U') is not null drop table $qualified;") }
+        'view' { [void]$rollbackSql.AppendLine('if object_id(' + $qualifiedLiteral + ", N'V') is not null drop view $qualified;") }
+        'procedure' { [void]$rollbackSql.AppendLine('if object_id(' + $qualifiedLiteral + ", N'P') is not null drop procedure $qualified;") }
+        'funcao' { [void]$rollbackSql.AppendLine('if object_id(' + $qualifiedLiteral + ') is not null drop function ' + $qualified + ';') }
+        'sequence' { [void]$rollbackSql.AppendLine('if object_id(' + $qualifiedLiteral + ", N'SO') is not null drop sequence $qualified;") }
+        'sinonimo' { [void]$rollbackSql.AppendLine('if object_id(' + $qualifiedLiteral + ", N'SN') is not null drop synonym $qualified;") }
+        'trigger' { [void]$rollbackSql.AppendLine('if object_id(' + $qualifiedLiteral + ", N'TR') is not null drop trigger $qualified;") }
+        'coluna' {
+            $tableName = (Quote-SqlIdentifier $item.ParentSchema) + '.' + (Quote-SqlIdentifier $item.ParentName)
+            $columnName = Quote-SqlIdentifier $item.Column
+            [void]$rollbackSql.AppendLine('if col_length(' + (Sql-Literal $tableName) + ', ' + (Sql-Literal $item.Column) + ') is not null alter table ' + $tableName + ' drop column ' + $columnName + ';')
+        }
+    }
+}
+if ($rollbackOrdered.Count -eq 0) { [void]$rollbackSql.AppendLine('-- nenhum artefato reconhecido para remover.') }
+
 $environmentPath = [System.IO.Path]::GetFullPath((Join-Path $root $pastaAmbiente))
 if (-not $environmentPath.StartsWith($root.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
     throw 'o caminho da pasta do ambiente esta fora da pasta parametrizada.'
@@ -378,6 +425,12 @@ foreach ($groupName in @('Hdi', 'Global', 'Santander')) {
     Copy-Item -LiteralPath $outputPath -Destination $groupPath -Force
     [System.IO.File]::WriteAllLines((Join-Path $groupPath 'ordem.txt'), [string[]]$orderItems, (New-Object System.Text.UTF8Encoding($false)))
     [System.IO.File]::WriteAllText((Join-Path $groupPath 'escopo.txt'), $scopeValues[$pastaAmbiente][$groupName], [System.Text.Encoding]::ASCII)
+
+    $rollbackPath = Join-Path $groupPath 'rollback'
+    New-Item -ItemType Directory -Path $rollbackPath -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $rollbackPath $rollbackName), $rollbackSql.ToString(), (New-Object System.Text.UTF8Encoding($true)))
+    [System.IO.File]::WriteAllText((Join-Path $rollbackPath 'ordem.txt'), $rollbackName, (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText((Join-Path $rollbackPath 'escopo.txt'), $scopeValues[$pastaAmbiente][$groupName], [System.Text.Encoding]::ASCII)
 }
 
 Write-Output "arquivos sql lidos: $($files.Count)"
@@ -385,5 +438,6 @@ Write-Output "itens de catalogo gerados: $($rows.Count)"
 Write-Output "itens para revisao manual: $($manual.Count)"
 Write-Output "sql gerado: $outputPath"
 Write-Output "arquivos de ambiente gerados: $environmentPath"
+Write-Output "artefatos de rollback reconhecidos: $($rollbackOrdered.Count)"
 
 
