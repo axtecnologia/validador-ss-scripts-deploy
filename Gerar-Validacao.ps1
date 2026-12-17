@@ -230,7 +230,6 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
             { $_ -in 'PROCEDURE','PROC' } { 'procedure' }
             'FUNCTION' { 'funcao' }
         }
-        if ($kind -ne 'TABLE' -and $type) { Add-RollbackObject $type $obj.Schema $obj.Name '' '' '' $file.Name $line }
         if ($kind -eq 'TRIGGER') {
             $alterTail = $code.Substring([Math]::Min($code.Length, $match.Index + $match.Length))
             if ($alterTail -match '(?is)^\s*ON\s+(?:DATABASE|ALL\s+SERVER)\b') {
@@ -244,7 +243,16 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
             $tailStart = $match.Index + $match.Length
             $tail = $code.Substring($tailStart)
             if ($tail -match ('(?ims)^\s+ADD\s+(?<defs>.*?)(?=;|^\s*GO\b|^\s*(?:ALTER|CREATE|DROP|INSERT|UPDATE|DELETE|SELECT|EXEC)\b|\z)')) {
-                foreach ($column in (Get-ColumnNames $Matches.defs)) {
+                $definitions = $Matches.defs
+                foreach ($definition in (Split-TopLevel $definitions)) {
+                    if ($definition.Trim() -match ('(?is)^CONSTRAINT\s+(?<constraint>' + $identifier + ')')) {
+                        $constraintName = Identifier-Value $Matches.constraint
+                        Add-RollbackObject 'constraint' $obj.Schema $constraintName $obj.Schema $obj.Name '' $file.Name $line
+                    } elseif ($definition.Trim() -match '(?is)^(?:PRIMARY\s+KEY|FOREIGN\s+KEY|UNIQUE|CHECK)\b') {
+                        Add-Manual $file.Name $line 'constraint sem nome explicito em alter table; o nome gerado pelo SQL Server nao pode ser identificado com seguranca.'
+                    }
+                }
+                foreach ($column in (Get-ColumnNames $definitions)) {
                     Add-Row 'coluna' $obj.Schema $column $obj.Schema $obj.Name $column $file.Name $line
                     Add-RollbackObject 'coluna' $obj.Schema $column $obj.Schema $obj.Name $column $file.Name $line
                 }
@@ -265,6 +273,18 @@ for ($fileIndex = 0; $fileIndex -lt $files.Count; $fileIndex++) {
                     foreach ($column in $viewCols.Columns) { Add-Row 'coluna' $obj.Schema $column $obj.Schema $obj.Name $column $file.Name $line }
                 } else { Add-Manual $file.Name $line 'colunas de saida do alter view nao puderam ser identificadas com seguranca.' }
             }
+        }
+    }
+
+    $indexPattern = '(?i)\bCREATE\s+(?:UNIQUE\s+)?(?:(?:CLUSTERED|NONCLUSTERED)(?:\s+COLUMNSTORE)?|XML|SPATIAL)?\s*INDEX\s+(?<index>' + $identifier + ')\s+ON\s+(?<table>' + $objectName + ')'
+    foreach ($match in [regex]::Matches($code, $indexPattern)) {
+        $indexName = Identifier-Value $match.Groups['index'].Value
+        $table = Parse-Name $match.Groups['table'].Value
+        $line = Line-At $code $match.Index
+        if ($table.Valid) {
+            Add-RollbackObject 'indice' $table.Schema $indexName $table.Schema $table.Name '' $file.Name $line
+        } else {
+            Add-Manual $file.Name $line 'nome da tabela do create index nao foi reconhecido para o rollback.'
         }
     }
 
@@ -353,30 +373,37 @@ $rollbackName = '01_drop_artefatos.sql'
 $rollbackSql = New-Object System.Text.StringBuilder
 [void]$rollbackSql.AppendLine('use ' + $databaseQuoted)
 [void]$rollbackSql.AppendLine('go')
-[void]$rollbackSql.AppendLine('-- rollback gerado a partir dos CREATE/ALTER reconhecidos nos arquivos de origem.')
+[void]$rollbackSql.AppendLine('-- rollback gerado para objetos CREATE e adicoes ALTER TABLE ADD reconhecidas.')
 $createdTables = @{}
 foreach ($item in $rollbackObjects) {
     if ($item.Type -eq 'tabela') { $createdTables[($item.Schema + '|' + $item.Name).ToLowerInvariant()] = $true }
 }
-$rollbackPriority = @{ trigger=0; view=1; funcao=1; procedure=1; sinonimo=1; sequence=1; coluna=2; tabela=3 }
+$rollbackPriority = @{ trigger=0; view=1; funcao=1; procedure=1; sinonimo=1; sequence=1; constraint=2; indice=2; coluna=3; tabela=4 }
 $rollbackOrdered = @($rollbackObjects | Where-Object {
     $_.Type -ne 'coluna' -or -not $createdTables.ContainsKey(($_.ParentSchema + '|' + $_.ParentName).ToLowerInvariant())
 } | Sort-Object @{ Expression={ $rollbackPriority[$_.Type] } }, @{ Expression={ $_.File }; Descending=$true }, @{ Expression={ $_.Line }; Descending=$true })
 foreach ($item in $rollbackOrdered) {
     $qualified = (Quote-SqlIdentifier $item.Schema) + '.' + (Quote-SqlIdentifier $item.Name)
-    $qualifiedLiteral = Sql-Literal $qualified
     switch ($item.Type) {
-        'tabela' { [void]$rollbackSql.AppendLine('if object_id(' + $qualifiedLiteral + ", N'U') is not null drop table $qualified;") }
-        'view' { [void]$rollbackSql.AppendLine('if object_id(' + $qualifiedLiteral + ", N'V') is not null drop view $qualified;") }
-        'procedure' { [void]$rollbackSql.AppendLine('if object_id(' + $qualifiedLiteral + ", N'P') is not null drop procedure $qualified;") }
-        'funcao' { [void]$rollbackSql.AppendLine('if object_id(' + $qualifiedLiteral + ') is not null drop function ' + $qualified + ';') }
-        'sequence' { [void]$rollbackSql.AppendLine('if object_id(' + $qualifiedLiteral + ", N'SO') is not null drop sequence $qualified;") }
-        'sinonimo' { [void]$rollbackSql.AppendLine('if object_id(' + $qualifiedLiteral + ", N'SN') is not null drop synonym $qualified;") }
-        'trigger' { [void]$rollbackSql.AppendLine('if object_id(' + $qualifiedLiteral + ", N'TR') is not null drop trigger $qualified;") }
+        'tabela' { [void]$rollbackSql.AppendLine('drop table ' + $qualified + ';') }
+        'view' { [void]$rollbackSql.AppendLine('drop view ' + $qualified + ';') }
+        'procedure' { [void]$rollbackSql.AppendLine('drop procedure ' + $qualified + ';') }
+        'funcao' { [void]$rollbackSql.AppendLine('drop function ' + $qualified + ';') }
+        'sequence' { [void]$rollbackSql.AppendLine('drop sequence ' + $qualified + ';') }
+        'sinonimo' { [void]$rollbackSql.AppendLine('drop synonym ' + $qualified + ';') }
+        'trigger' { [void]$rollbackSql.AppendLine('drop trigger ' + $qualified + ';') }
         'coluna' {
             $tableName = (Quote-SqlIdentifier $item.ParentSchema) + '.' + (Quote-SqlIdentifier $item.ParentName)
             $columnName = Quote-SqlIdentifier $item.Column
-            [void]$rollbackSql.AppendLine('if col_length(' + (Sql-Literal $tableName) + ', ' + (Sql-Literal $item.Column) + ') is not null alter table ' + $tableName + ' drop column ' + $columnName + ';')
+            [void]$rollbackSql.AppendLine('alter table ' + $tableName + ' drop column ' + $columnName + ';')
+        }
+        'constraint' {
+            $tableName = (Quote-SqlIdentifier $item.ParentSchema) + '.' + (Quote-SqlIdentifier $item.ParentName)
+            [void]$rollbackSql.AppendLine('alter table ' + $tableName + ' drop constraint ' + (Quote-SqlIdentifier $item.Name) + ';')
+        }
+        'indice' {
+            $tableName = (Quote-SqlIdentifier $item.ParentSchema) + '.' + (Quote-SqlIdentifier $item.ParentName)
+            [void]$rollbackSql.AppendLine('drop index ' + (Quote-SqlIdentifier $item.Name) + ' on ' + $tableName + ';')
         }
     }
 }
